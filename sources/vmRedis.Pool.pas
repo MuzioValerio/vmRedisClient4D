@@ -50,6 +50,14 @@
  - Updated:   29/11/2026 - TvmPooledRedisClient: class operator Assign che
    trasferisce la proprietà della connessione, così una copia del record
    non la rilascia due volte (#11)
+ - Updated:   29/11/2026 - Validazione delle connessioni (#12, parte di #13):
+   IsHealthy controlla solo IsConnected, senza I/O; Validate fa un solo PING.
+   Il PING si fa in acquisizione, fuori dal lock, solo sulle connessioni
+   inattive da più di ValidationInterval; se fallisce la connessione viene
+   distrutta. Le connessioni disconnesse vengono rimosse davvero e liberano
+   lo slot. CleanupIdleConnections non gira più a ogni rilascio ma al massimo
+   una volta ogni ValidationInterval (CleanupIfDue). Rimossi ValidateConnections
+   e la soglia di 3 errori: ErrorCount resta solo come informazione.
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Pool;
@@ -180,14 +188,15 @@ type
     FInitialized: Boolean;
     FShutdown: Boolean;
     FTransport: string;
+    FLastCleanupAt: TDateTime;
 
     function CreateConnection: TvmPooledConnection;
     procedure DestroyConnection(aConnection: TvmPooledConnection);
-    function FindIdleConnection: TvmPooledConnection;
+    function FindIdleConnection(out aNeedsValidation: Boolean): TvmPooledConnection;
     function CanCreateNewConnection: Boolean;
     procedure EnsureMinConnections;
     procedure CleanupIdleConnections;
-    procedure ValidateConnections;
+    procedure CleanupIfDue;
     procedure UpdateAcquireTime(aTimeMs: Int64);
     // Acquisisce internamente, opzionalmente riposizionando il db
     function InternalAcquire(aDb: Integer = -1): IvmRedisClient;
@@ -363,20 +372,10 @@ end;
 
 function TvmPooledConnection.GetIsHealthy: Boolean;
 begin
+  // Controllo economico, senza I/O: il PING lo fa Validate, e solo
+  // sulle connessioni inattive da più di ValidationInterval (#12)
   try
-    if not Assigned(FClient) then
-      Exit(False);
-
-    if not FClient.IsConnected then
-      Exit(False);
-
-    // Se troppi errori, considera non healthy
-    if FErrorCount > 3 then
-      Exit(False);
-
-    // Health check dettagliato
-    var HealthInfo := FClient.HealthCheckDetailed;
-    Result := HealthInfo.IsHealthy;
+    Result := Assigned(FClient) and FClient.IsConnected;
   except
     Result := False;
   end;
@@ -450,8 +449,9 @@ function TvmPooledConnection.Validate: Boolean;
 begin
   FLock.Enter;
   try
-    Result := IsHealthy;
-    
+    // Un solo round trip: PING (Ping intercetta le eccezioni e restituisce False)
+    Result := IsHealthy and FClient.Ping;
+
     if not Result then
       Inc(FErrorCount)
     else
@@ -559,6 +559,7 @@ begin
   FLock.Enter;
   try
     EnsureMinConnections;
+    FLastCleanupAt := Now;
     FInitialized := True;
     if Assigned(FLogger) then
       FLogger.LogInfo(Format('Inizializzazione pool con min=%d, max=%d connessioni', [FConfig.MinConnections, FConfig.MaxConnections]));
@@ -629,29 +630,36 @@ begin
   end;
 end;
 
-function TvmRedisConnectionPool.FindIdleConnection: TvmPooledConnection;
+function TvmRedisConnectionPool.FindIdleConnection(out aNeedsValidation: Boolean): TvmPooledConnection;
 begin
+  // Chiamata con FLock acquisito. Nessun I/O: la connessione trovata viene
+  // riservata (InUse) e, se serve, il chiamante la valida fuori dal lock.
   Result := nil;
+  aNeedsValidation := False;
 
-  for var Connection in FConnections do
+  for var I := FConnections.Count - 1 downto 0 do
   begin
-    if not Connection.InUse then
+    var lConnection := FConnections[I];
+    if lConnection.InUse then
+      Continue;
+
+    if not lConnection.IsHealthy then
     begin
-      // Verifica che sia healthy
-      if Connection.IsHealthy then
-      begin
-        if Connection.TryAcquire then
-        begin
-          Result := Connection;
-          Exit;
-        end;
-      end
-      else
-      begin
-        // Connessione non healthy
-        if Assigned(FLogger) then
-          FLogger.LogWarning('Connessione non healthy trovata, verrà rimossa');
-      end;
+      // Connessione disconnessa: va rimossa subito, così libera lo slot (#12)
+      if Assigned(FLogger) then
+        FLogger.LogWarning('Connessione disconnessa trovata nel pool: rimossa');
+      DestroyConnection(lConnection);
+      Inc(FStats.TotalDestroyed);
+      Inc(FStats.TotalErrors);
+      Continue;
+    end;
+
+    // Il tempo di inattività va letto prima di TryAcquire, che lo azzera
+    var lIdleMs := lConnection.IdleTimeMs;
+    if lConnection.TryAcquire then
+    begin
+      aNeedsValidation := FConfig.EnableHealthCheck and (lIdleMs > FConfig.ValidationInterval);
+      Exit(lConnection);
     end;
   end;
 end;
@@ -688,72 +696,59 @@ end;
 
 procedure TvmRedisConnectionPool.CleanupIdleConnections;
 begin
-  if FConfig.IdleTimeout <= 0 then
-    Exit;
-
-  var RemovedCount := 0;
+  // Chiamata con FLock acquisito. Nessun I/O (#12, #13):
+  // - le connessioni disconnesse vengono sempre rimosse, anche sotto il minimo;
+  // - quelle inattive oltre IdleTimeout solo finché si resta sopra MinConnections.
+  var lRemovedCount := 0;
 
   for var I := FConnections.Count - 1 downto 0 do
   begin
-    var Connection := FConnections[i];
+    var lConnection := FConnections[I];
 
-    if Connection.InUse then
+    if lConnection.InUse then
       Continue;
 
-    if FConnections.Count <= FConfig.MinConnections then
-      Break;
+    var lIsDead := not lConnection.IsHealthy;
+    var lIsIdle := (lConnection.IdleTimeMs > FConfig.IdleTimeout) and
+                   (FConnections.Count > FConfig.MinConnections);
 
-    var IsIdle := Connection.IdleTimeMs > FConfig.IdleTimeout;
-    if IsIdle or (not Connection.IsHealthy) then
+    if lIsDead or lIsIdle then
     begin
       if Assigned(FLogger) then
       begin
-        if IsIdle then
-          FLogger.LogDebug(Format('Rimozione connessione idle da %d ms', [Connection.IdleTimeMs]))
+        if lIsDead then
+          FLogger.LogDebug('Rimozione connessione disconnessa')
         else
-          FLogger.LogDebug('Rimozione connessione non Healthy');
+          FLogger.LogDebug(Format('Rimozione connessione idle da %d ms', [lConnection.IdleTimeMs]));
       end;
 
-      DestroyConnection(Connection);
+      DestroyConnection(lConnection);
       Inc(FStats.TotalDestroyed);
-      Inc(RemovedCount);
+      if lIsDead then
+        Inc(FStats.TotalErrors);
+      Inc(lRemovedCount);
     end;
   end;
 
-  if (RemovedCount > 0) and Assigned(FLogger) then
-    FLogger.LogInfo(Format('Rimosse %d connessioni idle', [RemovedCount]));
+  if (lRemovedCount > 0) and Assigned(FLogger) then
+    FLogger.LogInfo(Format('Rimosse %d connessioni idle o disconnesse', [lRemovedCount]));
 end;
 
-procedure TvmRedisConnectionPool.ValidateConnections;
+procedure TvmRedisConnectionPool.CleanupIfDue;
 begin
-  if not FConfig.EnableHealthCheck then
+  // Chiamata con FLock acquisito: pulizia al massimo una volta ogni ValidationInterval,
+  // invece che a ogni rilascio (#12, #13)
+  if MilliSecondsBetween(Now, FLastCleanupAt) < FConfig.ValidationInterval then
     Exit;
 
-  var lInvalid := TList<TvmPooledConnection>.Create;
-  try
-    for var lConn in FConnections do
-      if not lConn.InUse and not lConn.Validate then
-        lInvalid.Add(lConn);
-
-    for var lConn in lInvalid do
-    begin
-      if Assigned(FLogger) then
-        FLogger.LogWarning('Rimossa connessione non valida dal pool');
-      DestroyConnection(lConn);
-      Inc(FStats.TotalDestroyed);
-      Inc(FStats.TotalErrors);
-    end;
-
-    if lInvalid.Count > 0 then
-      EnsureMinConnections;
-  finally
-    lInvalid.Free;
-  end;
+  FLastCleanupAt := Now;
+  CleanupIdleConnections;
 end;
 
 function TvmRedisConnectionPool.InternalAcquire(aDb: Integer): IvmRedisClient;
 var
   lConnection: TvmPooledConnection;
+  lNeedsValidation: Boolean;
 begin
   if not FInitialized then
     raise EvmRedisException.Create('Pool non inizializzato. Chiamare Initialize prima.');
@@ -769,9 +764,12 @@ begin
 
     while (lConnection = nil) and (Now < lTimeoutTime) do
     begin
+      lNeedsValidation := False;
+
       FLock.Enter;
       try
-        lConnection := FindIdleConnection;
+        CleanupIfDue;
+        lConnection := FindIdleConnection(lNeedsValidation);
 
         if (lConnection = nil) and CanCreateNewConnection then
         begin
@@ -794,6 +792,25 @@ begin
         end;
       finally
         FLock.Leave;
+      end;
+
+      // PING fuori dal lock: la connessione è già riservata (InUse), quindi
+      // nessun altro thread la tocca. Se fallisce la si distrugge e si riprova
+      // subito con la successiva (#12).
+      if (lConnection <> nil) and lNeedsValidation and (not lConnection.Validate) then
+      begin
+        if Assigned(FLogger) then
+          FLogger.LogWarning('PING fallito su una connessione inattiva: rimossa dal pool');
+        FLock.Enter;
+        try
+          DestroyConnection(lConnection);
+          Inc(FStats.TotalDestroyed);
+          Inc(FStats.TotalErrors);
+        finally
+          FLock.Leave;
+        end;
+        lConnection := nil;
+        Continue;
       end;
 
       if lConnection = nil then
@@ -894,7 +911,8 @@ begin
     if not lFound and Assigned(FLogger) then
       FLogger.LogWarning('Tentativo di rilasciare connessione non nel pool');
 
-    CleanupIdleConnections;
+    // La pulizia non si fa più a ogni rilascio ma in acquisizione, al massimo
+    // una volta ogni ValidationInterval (CleanupIfDue, #12)
   finally
     FLock.Leave;
   end;

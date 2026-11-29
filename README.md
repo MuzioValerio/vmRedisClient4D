@@ -951,10 +951,15 @@ Connection Pooling maintains a set of already-open Redis connections ready for u
 
 The pool is managed by `TvmRedisConnectionPool` (implements `IvmRedisConnectionPool`). Internally it uses a `TObjectList<TvmPooledConnection>` protected by a `TCriticalSection`. Each `TvmPooledConnection` wraps an `IvmRedisClient` and tracks:
 
-- **IsHealthy** — checks that the connection responds correctly
+- **IsHealthy** — whether the socket is still connected (no network round trip)
 - **IdleTimeMs** — how long it has been idle
-- **ErrorCount** — consecutive errors (threshold 3 → automatic removal)
+- **ErrorCount** — consecutive failed validations (informational only)
 - **CurrentDb** — currently selected database, read from `IvmRedisClient.CurrentDb` (for automatic `SELECT`)
+
+**Validation and cleanup:**
+- When a connection is acquired after being idle for longer than `ValidationInterval` (and `EnableHealthCheck` is on), the pool sends one `PING`, outside the pool lock. If the `PING` fails, the connection is destroyed and the pool tries the next one.
+- Disconnected connections are removed as soon as the pool finds them, so they free their slot.
+- Releasing a connection does no network I/O. Cleanup runs during acquisition, at most once every `ValidationInterval`: it removes disconnected connections and those idle for longer than `IdleTimeout`, the latter only while the pool stays above `MinConnections`.
 
 ### Configuration
 

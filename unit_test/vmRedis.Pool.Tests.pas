@@ -120,6 +120,14 @@ type
     procedure Test_Pool_AcquireOnDb_InvalidDb_DoesNotLeakSlots;
 
     // -------------------------------------------------------------------------
+    // Test Validazione e pulizia delle connessioni (#12)
+    // -------------------------------------------------------------------------
+    [Test]
+    procedure Test_Pool_KilledConnection_IsReplaced;
+    [Test]
+    procedure Test_Pool_IdleConnections_CleanedUpOnAcquire;
+
+    // -------------------------------------------------------------------------
     // Test Stato della connessione al rilascio (#3)
     // -------------------------------------------------------------------------
     [Test]
@@ -567,6 +575,97 @@ begin
   Assert.IsTrue(lClient.IsConnected, 'Client dovrebbe essere connesso');
 
   FPool.ReleaseConnection(lClient);
+end;
+
+{$ENDREGION}
+
+{$REGION 'Test Validazione e pulizia delle connessioni'}
+
+procedure TvmRedisPoolTests.Test_Pool_KilledConnection_IsReplaced;
+var
+  lPool: IvmRedisConnectionPool;
+  lClient, lKiller: IvmRedisClient;
+  lKilledId, lNewId: Int64;
+begin
+  // Pool con una sola connessione: se quella morta non viene rimossa,
+  // lo slot resta occupato e l'acquisizione successiva va in timeout (#12)
+  var lConfig := FPoolConfig;
+  lConfig.MinConnections := 1;
+  lConfig.MaxConnections := 1;
+  lConfig.ValidationInterval := 100;
+  lConfig.EnableHealthCheck := True;
+  lPool := TvmRedisConnectionPool.New(lConfig, FRedisConfig, nil, FTransport);
+  lPool.Initialize;
+  try
+    lClient := lPool.AcquireConnection;
+    lKilledId := lClient.ExecuteCommand(['CLIENT', 'ID']).AsInteger;
+    lPool.ReleaseConnection(lClient);
+    lClient := nil;
+
+    // Chiusura lato server della connessione libera nel pool
+    lKiller := TvmRedisClient.New(FRedisConfig, nil, FTransport);
+    lKiller.Connect;
+    try
+      lKiller.ExecuteCommand(['CLIENT', 'KILL', 'ID', IntToStr(lKilledId)]);
+    finally
+      lKiller.Disconnect;
+    end;
+
+    // Oltre ValidationInterval: in acquisizione il PING scopre la connessione morta
+    Sleep(300);
+
+    lClient := lPool.AcquireConnection;
+    try
+      Assert.IsTrue(lClient.Ping, 'La connessione restituita dovrebbe funzionare');
+      lNewId := lClient.ExecuteCommand(['CLIENT', 'ID']).AsInteger;
+      Assert.IsTrue(lKilledId <> lNewId, 'La connessione chiusa dal server dovrebbe essere stata sostituita');
+      Assert.AreEqual(1, lPool.GetStats.TotalConnections, 'La connessione morta non deve occupare uno slot');
+    finally
+      lPool.ReleaseConnection(lClient);
+    end;
+  finally
+    lPool.Shutdown;
+  end;
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_IdleConnections_CleanedUpOnAcquire;
+var
+  lPool: IvmRedisConnectionPool;
+  lClients: array[0..2] of IvmRedisClient;
+begin
+  var lConfig := FPoolConfig;
+  lConfig.MinConnections := 1;
+  lConfig.MaxConnections := 3;
+  lConfig.IdleTimeout := 100;
+  lConfig.ValidationInterval := 100;
+  lPool := TvmRedisConnectionPool.New(lConfig, FRedisConfig, nil, FTransport);
+  lPool.Initialize;
+  try
+    for var I := 0 to High(lClients) do
+      lClients[I] := lPool.AcquireConnection;
+    for var I := 0 to High(lClients) do
+    begin
+      lPool.ReleaseConnection(lClients[I]);
+      lClients[I] := nil;
+    end;
+
+    // Il rilascio non fa più pulizia: le 3 connessioni restano nel pool
+    Assert.AreEqual(3, lPool.GetStats.TotalConnections, 'Il rilascio non dovrebbe rimuovere connessioni');
+
+    // Oltre IdleTimeout e ValidationInterval: la pulizia avviene alla prossima acquisizione
+    Sleep(300);
+
+    lClients[0] := lPool.AcquireConnection;
+    try
+      Assert.IsTrue(lClients[0].Ping, 'La connessione restituita dovrebbe funzionare');
+      Assert.AreEqual(1, lPool.GetStats.TotalConnections,
+        'Le connessioni inattive oltre IdleTimeout dovrebbero essere rimosse fino a MinConnections');
+    finally
+      lPool.ReleaseConnection(lClients[0]);
+    end;
+  finally
+    lPool.Shutdown;
+  end;
 end;
 
 {$ENDREGION}
