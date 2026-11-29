@@ -29,6 +29,8 @@
 
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   13/11/2026 - Test_Client_CreatePubSub_UsesClientProvider (punto 8),
+   Test_Publisher_PubSubNumSub_DuplicateChannels (punto 10)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub.Tests;
@@ -46,6 +48,8 @@ uses
   vmRedis.Client.Intf,
   vmRedis.PubSub,
   vmRedis.Connection.Config,
+  vmRedis.Transport.Intf,
+  vmRedis.Transport.Registry,
   vmRedis.Types;
 
 type
@@ -79,6 +83,8 @@ type
     procedure Test_Publisher_PubSubChannels;
     [Test]
     procedure Test_Publisher_PubSubNumSub;
+    [Test]
+    procedure Test_Publisher_PubSubNumSub_DuplicateChannels;
     [Test]
     procedure Test_Publisher_PubSubNumPat;
 
@@ -127,6 +133,8 @@ type
     procedure Test_Client_CreateSubscriber;
     [Test]
     procedure Test_Client_Publish_DirectMethod;
+    [Test]
+    procedure Test_Client_CreatePubSub_UsesClientProvider;
 
     // -------------------------------------------------------------------------
     // Test Validazioni
@@ -334,6 +342,27 @@ begin
 
   FPublisher.Disconnect;
   FSubscriber.Disconnect;
+end;
+
+procedure TvmRedisPubSubTests.Test_Publisher_PubSubNumSub_DuplicateChannels;
+var
+  lNumSub: TDictionary<string, Integer>;
+begin
+  // Redis ripete la coppia canale/numero per ogni canale duplicato:
+  // PubSubNumSub non deve sollevare eccezioni e deve restituire una sola voce
+  FPublisher.Connect;
+  try
+    lNumSub := FPublisher.PubSubNumSub(['test:numsub:dup', 'test:numsub:dup']);
+    try
+      Assert.AreEqual(1, lNumSub.Count, 'Un canale duplicato dovrebbe produrre una sola voce');
+      Assert.IsTrue(lNumSub.ContainsKey('test:numsub:dup'), 'Dovrebbe contenere il canale');
+      Assert.AreEqual(0, lNumSub['test:numsub:dup'], 'Nessun subscriber sul canale');
+    finally
+      lNumSub.Free;
+    end;
+  finally
+    FPublisher.Disconnect;
+  end;
 end;
 
 procedure TvmRedisPubSubTests.Test_Publisher_PubSubNumPat;
@@ -891,6 +920,45 @@ begin
     Assert.AreEqual(0, lCount, 'Nessun subscriber dovrebbe ricevere il messaggio');
   finally
     lClient.Disconnect;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Client_CreatePubSub_UsesClientProvider;
+const
+  SPY_PROVIDER = 'spy-grijjy';
+var
+  lAcquireCount: Integer;
+  lClient: IvmRedisClient;
+  lPub: IvmRedisPubSubPublisher;
+  lSub: IvmRedisPubSubClient;
+begin
+  // Provider "spia": conta le richieste e delega a grijjy. Se publisher e
+  // subscriber non usano il provider del client, il contatore resta a 1.
+  lAcquireCount := 0;
+  TvmRedisTransportRegistry.RegisterProvider(SPY_PROVIDER,
+    function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
+    begin
+      Inc(lAcquireCount);
+      Result := TvmRedisTransportRegistry.Acquire('grijjy', aConfig, aLogger);
+    end);
+
+  lClient := TvmRedisClient.New(FConfig, nil, SPY_PROVIDER);
+  Assert.AreEqual(1, lAcquireCount, 'Il client dovrebbe richiedere un trasporto al provider spia');
+
+  lPub := lClient.CreatePublisher;
+  Assert.AreEqual(2, lAcquireCount, 'CreatePublisher dovrebbe usare il provider del client');
+
+  lSub := lClient.CreateSubscriber;
+  Assert.AreEqual(3, lAcquireCount, 'CreateSubscriber dovrebbe usare il provider del client');
+
+  lPub.Connect;
+  lSub.Connect;
+  try
+    Assert.IsTrue(lPub.IsConnected, 'Il publisher dovrebbe connettersi tramite il provider del client');
+    Assert.IsTrue(lSub.IsConnected, 'Il subscriber dovrebbe connettersi tramite il provider del client');
+  finally
+    lSub.Disconnect;
+    lPub.Disconnect;
   end;
 end;
 

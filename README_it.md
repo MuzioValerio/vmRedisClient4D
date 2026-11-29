@@ -1040,6 +1040,8 @@ begin
 end;  // ← Finalize chiama automaticamente Release
 ```
 
+Copiare il record trasferisce la proprietà della connessione: dopo `lB := lA` solo `lB` la possiede e solo `lB` la rilascia, quindi la connessione non viene mai rilasciata due volte. Passa il record solo come `const` o `var`: un parametro per valore prende la proprietà e rilascia la connessione all'uscita della routine.
+
 ### Pattern 4 — Database Specifico
 
 Il pool invia `SELECT` automaticamente se la connessione acquisita non è già sul database richiesto.

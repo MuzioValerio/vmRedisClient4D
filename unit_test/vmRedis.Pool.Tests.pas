@@ -166,6 +166,10 @@ type
     procedure Test_PooledClient_AutoRelease;
     [Test]
     procedure Test_PooledClient_ManualRelease;
+    [Test]
+    procedure Test_PooledClient_Copy_DoesNotDoubleRelease;
+    [Test]
+    procedure Test_PooledClient_Reassign_ReleasesPrevious;
 
     // -------------------------------------------------------------------------
     // Test Shutdown
@@ -967,6 +971,57 @@ begin
   Assert.IsFalse(lPooledClient.Acquired, 'Acquired dovrebbe essere False dopo Release');
   Assert.IsNull(lPooledClient.Client,    'Client dovrebbe essere nil dopo Release');
   Assert.AreEqual(0, FPool.GetStats.ActiveConnections, 'Connessione dovrebbe essere rilasciata');
+end;
+
+procedure TvmRedisPoolTests.Test_PooledClient_Copy_DoesNotDoubleRelease;
+var
+  lOther: IvmRedisClient;
+begin
+  FPool.Initialize;
+
+  begin
+    var lA := TvmPooledRedisClient.Create(FPool);
+    var lB := lA;  // la copia trasferisce la proprietà
+
+    Assert.IsFalse(lA.Acquired, 'La sorgente non dovrebbe più possedere la connessione');
+    Assert.IsTrue(lB.Acquired,  'La destinazione dovrebbe possedere la connessione');
+    Assert.AreEqual(1, FPool.GetStats.ActiveConnections, 'La copia non deve acquisire un''altra connessione');
+
+    lB.Release;
+    Assert.AreEqual(0, FPool.GetStats.ActiveConnections, 'Connessione dovrebbe essere rilasciata');
+
+    // Un altro consumer prende (probabilmente) la stessa connessione
+    lOther := FPool.AcquireConnection;
+    Assert.AreEqual(1, FPool.GetStats.ActiveConnections);
+    // Fine dello scope: lA e lB vengono finalizzati e non devono rilasciare nulla
+  end;
+
+  try
+    Assert.AreEqual(1, FPool.GetStats.ActiveConnections,
+      'La finalizzazione delle copie non deve rilasciare la connessione di un altro consumer');
+  finally
+    FPool.ReleaseConnection(lOther);
+  end;
+  Assert.AreEqual(0, FPool.GetStats.ActiveConnections);
+end;
+
+procedure TvmRedisPoolTests.Test_PooledClient_Reassign_ReleasesPrevious;
+var
+  lPooledClient: TvmPooledRedisClient;
+begin
+  FPool.Initialize;
+
+  lPooledClient := TvmPooledRedisClient.Create(FPool);
+  Assert.AreEqual(1, FPool.GetStats.ActiveConnections);
+
+  // Riassegnazione: la connessione posseduta prima va rilasciata
+  lPooledClient := TvmPooledRedisClient.Create(FPool);
+  Assert.IsTrue(lPooledClient.Acquired);
+  Assert.AreEqual(1, FPool.GetStats.ActiveConnections,
+    'La connessione precedente dovrebbe essere rilasciata alla riassegnazione');
+
+  lPooledClient.Release;
+  Assert.AreEqual(0, FPool.GetStats.ActiveConnections);
 end;
 
 {$ENDREGION}

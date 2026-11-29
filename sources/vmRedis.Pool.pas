@@ -47,6 +47,9 @@
     distrutta invece di restare InUse per sempre (#6).
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/11/2026 - TvmPooledRedisClient: class operator Assign che
+   trasferisce la proprietà della connessione, così una copia del record
+   non la rilascia due volte (#11)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Pool;
@@ -220,7 +223,12 @@ type
     class procedure Execute(aPool: IvmRedisConnectionPool; aProc: TProc<IvmRedisClient>); overload;
   end;
 
-  // Classe per gestione pooled connection con try-finally automatico
+  PvmPooledRedisClient = ^TvmPooledRedisClient;
+
+  // Classe per gestione pooled connection con try-finally automatico.
+  // Una copia trasferisce la proprietà della connessione: la destinazione
+  // la possiede, la sorgente no. Passarlo solo come const o var: un
+  // parametro per valore prende la connessione e la rilascia all'uscita.
   TvmPooledRedisClient = record
     Pool: IvmRedisConnectionPool;
     Client: IvmRedisClient;
@@ -230,6 +238,8 @@ type
     procedure Release;
     class operator Initialize(out Dest: TvmPooledRedisClient);
     class operator Finalize(var Dest: TvmPooledRedisClient);
+    class operator Assign(var Dest: TvmPooledRedisClient;
+      const [ref] Src: TvmPooledRedisClient);
   end;
 
   // ============================================================================
@@ -964,6 +974,29 @@ end;
 class operator TvmPooledRedisClient.Finalize(var Dest: TvmPooledRedisClient);
 begin
   Dest.Release;
+end;
+
+class operator TvmPooledRedisClient.Assign(var Dest: TvmPooledRedisClient;
+  const [ref] Src: TvmPooledRedisClient);
+var
+  lSrc: PvmPooledRedisClient;
+begin
+  if @Dest = @Src then
+    Exit;
+
+  // La destinazione rilascia l'eventuale connessione che possedeva già
+  Dest.Release;
+
+  // Trasferimento di proprietà: la sorgente non possiede più la connessione.
+  // Anche "X := TvmPooledRedisClient.Create(...)" passa di qui: il compilatore
+  // costruisce un temporaneo, lo assegna a X e poi lo finalizza.
+  lSrc := @Src;
+  Dest.Pool := lSrc^.Pool;
+  Dest.Client := lSrc^.Client;
+  Dest.Acquired := lSrc^.Acquired;
+  lSrc^.Acquired := False;
+  lSrc^.Client := nil;
+  lSrc^.Pool := nil;
 end;
 
 constructor TvmPooledRedisClient.Create(aPool: IvmRedisConnectionPool);

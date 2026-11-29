@@ -1027,7 +1027,7 @@ begin
   try
     var lCursor: int64 := 0;
     repeat
-      lScan := FClient.Scan(lCursor, '', 0);
+      lScan := FClient.Scan(lCursor, Prefix + '*', 0);
       lCursor := lScan.Cursor;
       for var lItem in lScan.Items do
       begin
@@ -1035,8 +1035,8 @@ begin
       end;
     until (lCursor = 0);
 
-    for I := 1 to 3 do
-      Assert.AreEqual(3, lAll.Count, 'SCAN con pattern e senza count dovrebbe trovare esattamente 3 chiavi');
+    // Il pattern limita la ricerca alle chiavi del test: altre chiavi nel db0 non contano
+    Assert.AreEqual(3, lAll.Count, 'SCAN con pattern e senza count dovrebbe trovare esattamente 3 chiavi');
   finally
     lAll.Free;
   end;

@@ -20,10 +20,11 @@
  Info:
  Purpose:
  History:
-  - Updated:   2026 - Usa IvmRedisTransport invece di IvmRedisSynapseTransport diretto,
+  - Updated:  2026 - Usa IvmRedisTransport invece di IvmRedisSynapseTransport diretto,
                       crea il transport tramite Registry (provider configurabile)
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+  - Updated:  13/11/2026 - PubSubNumSub: dizionario liberato in caso di errore, canali duplicati ammessi (#10)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub;
@@ -479,21 +480,26 @@ end;
 function TvmRedisPubSubPublisher.PubSubNumSub(const aChannels: array of string): TDictionary<string, Integer>;
 begin
   Result := TDictionary<string, Integer>.Create;
-  var lCmd := TList<string>.Create;
   try
-    lCmd.Add('PUBSUB'); 
-    lCmd.Add('NUMSUB');
-    for var I := 0 to High(aChannels) do 
-      lCmd.Add(aChannels[I]);
-    var lItems := ExecuteAndParse(lCmd.ToArray).AsArray;
-    var J := 0;
-    while J < Length(lItems) - 1 do
-    begin
-      Result.Add(lItems[J].AsString, lItems[J + 1].AsInteger);
-      Inc(J, 2);
+    var lCmd := TList<string>.Create;
+    try
+      lCmd.Add('PUBSUB'); 
+      lCmd.Add('NUMSUB');
+      for var I := 0 to High(aChannels) do 
+        lCmd.Add(aChannels[I]);
+      var lItems := ExecuteAndParse(lCmd.ToArray).AsArray;
+      var J := 0;
+      while J < Length(lItems) - 1 do
+      begin
+        Result.AddOrSetValue(lItems[J].AsString, lItems[J + 1].AsInteger);
+        Inc(J, 2);
+      end;
+    finally 
+      lCmd.Free; 
     end;
-  finally 
-    lCmd.Free; 
+  except
+    Result.Free;
+    raise;
   end;
 end;
 

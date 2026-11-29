@@ -1040,6 +1040,8 @@ begin
 end;  // ← Finalize automatically calls Release
 ```
 
+Copying the record transfers ownership of the connection: after `lB := lA` only `lB` owns it and only `lB` releases it, so the connection is never released twice. Pass the record as `const` or `var` only: a by-value parameter takes ownership and releases the connection when the routine returns.
+
 ### Pattern 4 — Specific Database
 
 The pool automatically issues `SELECT` if the acquired connection is not already on the requested database.

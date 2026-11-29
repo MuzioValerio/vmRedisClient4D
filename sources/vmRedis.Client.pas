@@ -32,6 +32,7 @@
                       Fix Scan: MATCH e COUNT inviati solo se valorizzati (#7)
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   13/11/2026 - CreatePublisher e CreateSubscriber usano il provider del client (#8)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client;
@@ -61,6 +62,7 @@ type
     FLogger: IvmRedisLogger;
     FPipelineActive: Boolean;
     FPipelineCmdCount: Integer;
+    FProvider: string;
 
     // Helpers interni
     function  ExecuteAndParse(const aParts: array of string): IvmRedisResponse;
@@ -229,12 +231,12 @@ type
 
     function  ExecuteCommand(const aParts: array of string): IvmRedisResponse;
 
-    constructor Create(const aConfig: TvmRedisConnectionConfig; const aTransport: IvmRedisTransport; aLogger: IvmRedisLogger = nil); reintroduce;
+    constructor Create(const aConfig: TvmRedisConnectionConfig; const aTransport: IvmRedisTransport; const aProvider: string; aLogger: IvmRedisLogger = nil); reintroduce;
   public
     destructor Destroy; override;
 
     /// Crea un client usando il provider di trasporto specificato.
-    /// aProvider: 'synapse' (default) oppure 'native'
+    /// aProvider: 'synapse' (default) oppure 'grijjy'
     /// Per usare 'grijjy' includi vmRedis.Transport.Grijjy nel progetto.
     class function New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger = nil; const aProvider:  string = 'synapse'): IvmRedisClient;
   end;
@@ -248,14 +250,15 @@ uses
 
 class function TvmRedisClient.New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger; const aProvider: string): IvmRedisClient;
 begin
-  Result := TvmRedisClient.Create(aConfig, TvmRedisTransportRegistry.Acquire(aProvider, aConfig, aLogger), aLogger);
+  Result := TvmRedisClient.Create(aConfig, TvmRedisTransportRegistry.Acquire(aProvider, aConfig, aLogger), aProvider, aLogger);
 end;
 
-constructor TvmRedisClient.Create(const aConfig: TvmRedisConnectionConfig; const aTransport: IvmRedisTransport; aLogger: IvmRedisLogger);
+constructor TvmRedisClient.Create(const aConfig: TvmRedisConnectionConfig; const aTransport: IvmRedisTransport; const aProvider: string; aLogger: IvmRedisLogger);
 begin
   inherited Create;
   FConfig := aConfig;
   FLogger := aLogger;
+  FProvider := aProvider;
   FTransport := aTransport;
   FParser := TvmRedisProtocolParser.Create(FTransport);
   FInTransaction := False;
@@ -1813,12 +1816,12 @@ end;
 
 function TvmRedisClient.CreatePublisher: IvmRedisPubSubPublisher;
 begin 
-  Result := TvmRedisPubSubPublisher.Create(FConfig, FLogger); 
+  Result := TvmRedisPubSubPublisher.Create(FConfig, FLogger, FProvider); 
 end;
 
 function TvmRedisClient.CreateSubscriber: IvmRedisPubSubClient;
 begin 
-  Result := TvmRedisPubSubClient.Create(FConfig, FLogger); 
+  Result := TvmRedisPubSubClient.Create(FConfig, FLogger, FProvider); 
 end;
 
 function TvmRedisClient.Publish(const aChannel, aMessage: string): Integer;
