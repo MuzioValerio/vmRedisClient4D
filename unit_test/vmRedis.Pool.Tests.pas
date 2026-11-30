@@ -128,6 +128,14 @@ type
     procedure Test_Pool_IdleConnections_CleanedUpOnAcquire;
 
     // -------------------------------------------------------------------------
+    // Test Nessun I/O sotto il lock del pool (#13)
+    // -------------------------------------------------------------------------
+    [Test]
+    procedure Test_Pool_FailedCreation_ReleasesReservedSlot;
+    [Test]
+    procedure Test_Pool_ResetOnRelease_MultipleThreads;
+
+    // -------------------------------------------------------------------------
     // Test Stato della connessione al rilascio (#3)
     // -------------------------------------------------------------------------
     [Test]
@@ -664,6 +672,137 @@ begin
       lPool.ReleaseConnection(lClients[0]);
     end;
   finally
+    lPool.Shutdown;
+  end;
+end;
+
+{$ENDREGION}
+
+{$REGION 'Test Nessun I/O sotto il lock del pool'}
+
+procedure TvmRedisPoolTests.Test_Pool_FailedCreation_ReleasesReservedSlot;
+var
+  lPool: IvmRedisConnectionPool;
+begin
+  // Server inesistente: ogni creazione fallisce. Lo slot riservato con
+  // FPendingCreations deve tornare libero, altrimenti dopo MaxConnections
+  // tentativi il pool risulta saturo e si ottiene un timeout (#13)
+  var lRedisConfig := FRedisConfig;
+  lRedisConfig.Host := '127.0.0.1';
+  lRedisConfig.Port := 1;   // nessun servizio in ascolto
+  lRedisConfig.ConnectionTimeout := 500;
+  lRedisConfig.MaxRetries := 0;
+
+  var lConfig := FPoolConfig;
+  lConfig.MinConnections := 0;
+  lConfig.MaxConnections := 2;
+  lConfig.AcquireTimeout := 2000;
+  lPool := TvmRedisConnectionPool.New(lConfig, lRedisConfig, nil, FTransport);
+  lPool.Initialize;
+  try
+    for var I := 1 to lConfig.MaxConnections + 1 do
+    begin
+      var lFailed := False;
+      var lMessage := '';
+      var lIsTimeout := False;
+      try
+        lPool.AcquireConnection;
+      except
+        on E: Exception do
+        begin
+          lFailed := True;
+          lMessage := E.Message;
+          lIsTimeout := E is EvmRedisTimeoutException;
+        end;
+      end;
+
+      Assert.IsTrue(lFailed, Format('Tentativo %d: l''acquisizione dovrebbe fallire', [I]));
+      Assert.IsFalse(lIsTimeout,
+        Format('Tentativo %d: errore di connessione atteso, non un timeout da pool saturo (%s)', [I, lMessage]));
+    end;
+
+    var lStats := lPool.GetStats;
+    Assert.AreEqual(0, lStats.TotalConnections, 'Nessuna connessione dovrebbe essere entrata nel pool');
+    Assert.AreEqual(0, lStats.WaitingRequests,  'Nessuna richiesta dovrebbe risultare in attesa');
+  finally
+    lPool.Shutdown;
+  end;
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_ResetOnRelease_MultipleThreads;
+const
+  THREAD_COUNT = 6;
+  OPS_PER_THREAD = 15;
+var
+  lPool: IvmRedisConnectionPool;
+  lTasks: TArray<ITask>;
+  lErrors: TArray<string>;
+  lErrorLock: TCriticalSection;
+begin
+  // RESET al rilascio, ora fuori dal lock, con più thread insieme (#13)
+  var lConfig := FPoolConfig;
+  lConfig.MinConnections := 1;
+  lConfig.MaxConnections := 3;
+  lConfig.AcquireTimeout := 5000;
+  lConfig.ResetOnRelease := True;
+  lPool := TvmRedisConnectionPool.New(lConfig, FRedisConfig, nil, FTransport);
+  lPool.Initialize;
+
+  SetLength(lTasks, THREAD_COUNT);
+  SetLength(lErrors, 0);
+  lErrorLock := TCriticalSection.Create;
+  try
+    for var T := 0 to THREAD_COUNT - 1 do
+    begin
+      var lThreadIdx := T;
+      lTasks[T] := TTask.Create(
+        procedure
+        var
+          I: Integer;
+          lClient: IvmRedisClient;
+        begin
+          for I := 1 to OPS_PER_THREAD do
+          begin
+            try
+              lClient := lPool.AcquireConnection;
+              try
+                lClient.Select(2);   // stato "sporco" che il RESET deve annullare
+                lClient.Ping;
+              finally
+                lPool.ReleaseConnection(lClient);
+              end;
+            except
+              on E: Exception do
+              begin
+                lErrorLock.Enter;
+                try
+                  SetLength(lErrors, Length(lErrors) + 1);
+                  lErrors[High(lErrors)] := Format('T%d I%d: %s', [lThreadIdx, I, E.Message]);
+                finally
+                  lErrorLock.Leave;
+                end;
+              end;
+            end;
+          end;
+        end
+      );
+    end;
+
+    for var T := 0 to THREAD_COUNT - 1 do
+      lTasks[T].Start;
+
+    TTask.WaitForAll(lTasks);
+
+    Assert.AreEqual(0, Length(lErrors),
+      'Non dovrebbero esserci errori: ' + string.Join(', ', lErrors));
+
+    var lStats := lPool.GetStats;
+    Assert.AreEqual(0, lStats.ActiveConnections, 'Tutte le connessioni dovrebbero essere rilasciate');
+    Assert.AreEqual(0, lStats.WaitingRequests,   'Nessuna richiesta dovrebbe risultare in attesa');
+    Assert.AreEqual(Int64(0), Int64(lStats.TotalErrors), 'Nessun RESET dovrebbe fallire');
+    Assert.IsTrue(lStats.TotalConnections <= lConfig.MaxConnections, 'MaxConnections non deve essere superato');
+  finally
+    lErrorLock.Free;
     lPool.Shutdown;
   end;
 end;

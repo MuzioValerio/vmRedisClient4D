@@ -58,6 +58,11 @@
    lo slot. CleanupIdleConnections non gira più a ogni rilascio ma al massimo
    una volta ogni ValidationInterval (CleanupIfDue). Rimossi ValidateConnections
    e la soglia di 3 errori: ErrorCount resta solo come informazione.
+ - Updated:   30/11/2026 - Nessun I/O di rete sotto il lock del pool (#13):
+   CreateConnection fuori dal lock con slot riservati (FPendingCreations,
+   CreateReservedConnection); ResetState al rilascio fuori dal lock;
+   FWaitingRequests con TInterlocked, TotalAcquired e AverageAcquireTimeMs
+   aggiornati sotto il lock.
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Pool;
@@ -189,6 +194,7 @@ type
     FShutdown: Boolean;
     FTransport: string;
     FLastCleanupAt: TDateTime;
+    FPendingCreations: Integer;
 
     function CreateConnection: TvmPooledConnection;
     procedure DestroyConnection(aConnection: TvmPooledConnection);
@@ -200,6 +206,7 @@ type
     procedure UpdateAcquireTime(aTimeMs: Int64);
     // Acquisisce internamente, opzionalmente riposizionando il db
     function InternalAcquire(aDb: Integer = -1): IvmRedisClient;
+    function CreateReservedConnection: TvmPooledConnection;
   private
     procedure Initialize;
     procedure Shutdown;
@@ -666,7 +673,7 @@ end;
 
 function TvmRedisConnectionPool.CanCreateNewConnection: Boolean;
 begin
-  Result := FConnections.Count < FConfig.MaxConnections;
+  Result := FConnections.Count + FPendingCreations < FConfig.MaxConnections;
 end;
 
 procedure TvmRedisConnectionPool.EnsureMinConnections;
@@ -749,6 +756,7 @@ function TvmRedisConnectionPool.InternalAcquire(aDb: Integer): IvmRedisClient;
 var
   lConnection: TvmPooledConnection;
   lNeedsValidation: Boolean;
+  lMustCreate: Boolean;
 begin
   if not FInitialized then
     raise EvmRedisException.Create('Pool non inizializzato. Chiamare Initialize prima.');
@@ -759,12 +767,13 @@ begin
   var lTimeoutTime := IncMilliSecond(lStart, FConfig.AcquireTimeout);
   lConnection := nil;
 
-  try
-    Inc(FWaitingRequests);
 
+  TInterlocked.Increment(FWaitingRequests);
+  try
     while (lConnection = nil) and (Now < lTimeoutTime) do
     begin
       lNeedsValidation := False;
+      lMustCreate := False;
 
       FLock.Enter;
       try
@@ -773,26 +782,16 @@ begin
 
         if (lConnection = nil) and CanCreateNewConnection then
         begin
-          try
-            lConnection := CreateConnection;
-            FConnections.Add(lConnection);
-            lConnection.MarkAsUsed;
-            Inc(FStats.TotalCreated);
-            if Assigned(FLogger) then
-              FLogger.LogDebug('Creata nuova connessione on-demand');
-          except
-            on E: Exception do
-            begin
-              Inc(FStats.TotalErrors);
-              if Assigned(FLogger) then
-                FLogger.LogError('Errore creazione connessione: ' + E.Message);
-              raise;
-            end;
-          end;
+          Inc(FPendingCreations);
+          lMustCreate := True;
         end;
       finally
         FLock.Leave;
       end;
+
+      // Fuori dal lock: creazione della connessione
+      if lMustCreate then
+        lConnection := CreateReservedConnection;
 
       // PING fuori dal lock: la connessione è già riservata (InUse), quindi
       // nessun altro thread la tocca. Se fallisce la si distrugge e si riprova
@@ -839,7 +838,6 @@ begin
         finally
           FLock.Leave;
         end;
-
         raise;
       end;
     end;
@@ -847,13 +845,19 @@ begin
     Result := lConnection.Client;
 
     var lElapsed := MilliSecondsBetween(Now, lStart);
-    UpdateAcquireTime(lElapsed);
-    Inc(FStats.TotalAcquired);
+
+    FLock.Enter;
+    try
+      UpdateAcquireTime(lElapsed);
+      Inc(FStats.TotalAcquired);
+    finally
+      FLock.Leave;
+    end;
 
     if Assigned(FLogger) then
       FLogger.LogDebug(Format('Connessione acquisita in %d ms (db=%d)', [lElapsed, lConnection.CurrentDb]));
   finally
-    Dec(FWaitingRequests);
+    TInterlocked.Decrement(FWaitingRequests);
   end;
 end;
 
@@ -868,49 +872,65 @@ begin
 end;
 
 procedure TvmRedisConnectionPool.ReleaseConnection(aClient: IvmRedisClient);
+var
+  lConn: TvmPooledConnection;
 begin
   if not Assigned(aClient) then
     Exit;
 
+  lConn := nil;
   FLock.Enter;
   try
-    var lFound := False;
-    for var lConn in FConnections do
+    for var lItem in FConnections do
     begin
-      if lConn.Client = aClient then
+      if lItem.Client = aClient then
       begin
-        lFound := True;
+        lConn := lItem;
         Inc(FStats.TotalReleased);
-
-        if aClient.IsInTransaction or aClient.IsWatching or aClient.IsPipelineActive then
-        begin
-          if Assigned(FLogger) then
-            FLogger.LogWarning('Connessione rilasciata con MULTI/WATCH/pipeline aperti: viene distrutta');
-          DestroyConnection(lConn);
-          Inc(FStats.TotalDestroyed);
-        end
-        else if FConfig.ResetOnRelease and (not lConn.ResetState) then
-        begin
-          if Assigned(FLogger) then
-            FLogger.LogWarning('Reset fallito al rilascio: Connessione distrutta');
-          DestroyConnection(lConn);
-          Inc(FStats.TotalDestroyed);
-          Inc(FStats.TotalErrors);
-        end
-        else
-        begin
-          lConn.Release;
-          if Assigned(FLogger) then
-            FLogger.LogWarning('Connessione rilasciata al pool');
-        end;
-
         Break;
       end;
     end;
+  finally
+    FLock.Leave;
+  end;
 
-    if not lFound and Assigned(FLogger) then
+  if lConn = nil then
+  begin
+    if Assigned(FLogger) then
       FLogger.LogWarning('Tentativo di rilasciare connessione non nel pool');
+    Exit;
+  end;
 
+  var lDirty := aClient.IsInTransaction or aClient.IsWatching or aClient.IsPipelineActive;
+  var lResetFailed := (not lDirty) and FConfig.ResetOnRelease and (not lConn.ResetState);
+
+  FLock.Enter;
+  try
+    // Rimossa nel frattempo (per esempio da Shutdown): non va più toccata
+    if FConnections.IndexOf(lConn) < 0 then
+      Exit;
+
+    if lDirty then
+    begin
+      if Assigned(FLogger) then
+        FLogger.LogWarning('Connessione rilasciata con MULTI/WATCH/pipeline aperti: viene distrutta');
+      DestroyConnection(lConn);
+      Inc(FStats.TotalDestroyed);
+    end
+    else if lResetFailed then
+    begin
+      if Assigned(FLogger) then
+        FLogger.LogWarning('Reset fallito al rilascio: Connessione distrutta');
+      DestroyConnection(lConn);
+      Inc(FStats.TotalDestroyed);
+      Inc(FStats.TotalErrors);
+    end
+    else
+    begin
+      lConn.Release;
+      if Assigned(FLogger) then
+        FLogger.LogDebug('Connessione rilasciata al pool');
+    end;
     // La pulizia non si fa più a ogni rilascio ma in acquisizione, al massimo
     // una volta ogni ValidationInterval (CleanupIfDue, #12)
   finally
@@ -956,6 +976,57 @@ begin
   FLogger.LogInfo('=== Redis Connection Pool lStats ===');
   FLogger.LogInfo(lStats.ToString);
   FLogger.LogInfo('==================================');
+end;
+
+function TvmRedisConnectionPool.CreateReservedConnection: TvmPooledConnection;
+var
+  lShutdown: Boolean;
+begin
+  // Chiamata SENZA FLock: il chiamante ha già riservato uno slot con
+  // Inc(FPendingCreations). Connessione TCP, AUTH, SELECT e retry avvengono
+  // quindi senza bloccare gli altri thread (#13).
+  try
+    Result := CreateConnection;
+  except
+    on E: Exception do
+    begin
+      FLock.Enter;
+      try
+        Dec(FPendingCreations);
+        Inc(FStats.TotalErrors);
+      finally
+        FLock.Leave;
+      end;
+      if Assigned(FLogger) then
+        FLogger.LogError('Errore creazione connessione: ' + E.Message);
+      raise;
+    end;
+  end;
+
+  Result.MarkAsUsed;
+
+  FLock.Enter;
+  try
+    Dec(FPendingCreations);
+    lShutdown := FShutdown;
+    if not lShutdown then
+    begin
+      FConnections.Add(Result);
+      Inc(FStats.TotalCreated);
+    end;
+  finally
+    FLock.Leave;
+  end;
+
+  // Shutdown arrivato mentre la connessione veniva creata: non entra nel pool
+  if lShutdown then
+  begin
+    Result.Free;
+    raise EvmRedisException.Create('Pool in fase di shutdown');
+  end;
+
+  if Assigned(FLogger) then
+    FLogger.LogDebug('Creata nuova connessione on-demand');
 end;
 
 { TvmRedisPoolHelper }
