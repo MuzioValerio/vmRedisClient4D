@@ -55,6 +55,7 @@ uses
   DUnitX.TestFramework,
   vmRedis.Tests.Config in 'vmRedis.Tests.Config.pas',
   vmRedis.Client.Tests in 'vmRedis.Client.Tests.pas',
+  vmRedis.Protocol.Tests in 'vmRedis.Protocol.Tests.pas',
   vmRedis.Pool.Tests in 'vmRedis.Pool.Tests.pas',
   vmRedis.PubSub.Tests in 'vmRedis.PubSub.Tests.pas',
   vmRedis.Client.Intf in '..\sources\vmRedis.Client.Intf.pas',
@@ -106,6 +107,7 @@ begin
   WriteLn('                            statistiche, helper, TvmPooledRedisClient');
   WriteLn('  [3] vmRedis.PubSub.Tests  - Publisher, subscriber, pattern,');
   WriteLn('                            listener thread, factory methods');
+  WriteLn('  [4] vmRedis.Protocol.Tests - Risposte malformate e conversioni');
   WriteLn('');
 end;
 

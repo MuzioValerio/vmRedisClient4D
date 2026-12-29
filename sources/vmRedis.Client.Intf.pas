@@ -25,6 +25,7 @@
                       e CurrentDb, letti dal pool al rilascio della connessione (#3).
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - TryZScore (#17); documentato il comportamento in MULTI (#18)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client.Intf;
@@ -176,7 +177,9 @@ type
     function ZAdd(const aKey: string; aScore: Double; const aMember: string): Boolean;
     function ZAddOpt(const aKey: string; aScore: Double; const aMember: string; aOption: TvmRedisZAddOption; aCH: Boolean = False): Integer;
     function ZRem(const aKey: string; const aMembers: array of string): Integer;
+    // 0.0 se il membro non esiste: per distinguerlo da uno score 0 usare TryZScore
     function ZScore(const aKey, aMember: string): Double;
+    function TryZScore(const aKey, aMember: string; out aScore: Double): Boolean;
     function ZIncrBy(const aKey: string; aIncrement: Double; const aMember: string): Double;
     function ZCard(const aKey: string): Integer;
     function ZCount(const aKey, aMin, aMax: string): Integer;
@@ -203,6 +206,10 @@ type
     // =========================================================================
     procedure Watch(const aKeys: array of string);
     procedure Unwatch;
+    // Dopo Multi i comandi vengono solo accodati e i risultati arrivano da Exec.
+    // I metodi che restituiscono un tipo Delphi danno un valore neutro (False, 0,
+    // '' o array vuoto; -1 per ZRank e ZRevRank), quelli che restituiscono
+    // IvmRedisResponse danno la risposta QUEUED
     procedure Multi;
     function  Exec: IvmRedisResponse;
     procedure Discard;

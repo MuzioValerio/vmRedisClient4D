@@ -46,6 +46,7 @@
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
  - Updated:   29/12/2026 - transport e server da vmRedis.Tests.Config (punti 24, 27);
    test su timeout, provider e configurazione (punti 4, 37, 38)
+ - Updated:   29/12/2026 - TryZScore, precisione dei float, metodi tipizzati in MULTI (#17, #18)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client.Tests;
@@ -298,6 +299,12 @@ type
     [Test]
     procedure Test_ZScore_GetMemberScore;
     [Test]
+    procedure Test_TryZScore_DistinguishesMissingMember;
+    [Test]
+    procedure Test_ZScore_KeepsFullPrecision;
+    [Test]
+    procedure Test_IncrByFloat_StoresShortText;
+    [Test]
     procedure Test_ZIncrBy_IncrementScore;
     [Test]
     procedure Test_ZCard_GetSortedSetCardinality;
@@ -343,6 +350,12 @@ type
     procedure Test_Transaction_Discard;
     [Test]
     procedure Test_Transaction_Watch_Unwatch;
+    [Test]
+    procedure Test_Transaction_TypedMethods_ReturnNeutralValues;
+    [Test]
+    procedure Test_Transaction_ExecReturnsRealResults;
+    [Test]
+    procedure Test_Transaction_UnwatchInsideMulti;
 
     // -------------------------------------------------------------------------
     // Test Pipeline
@@ -2036,6 +2049,56 @@ begin
   FClient.Del([TEST_KEY]);
 end;
 
+procedure TvmRedisClientTests.Test_TryZScore_DistinguishesMissingMember;
+const
+  TEST_KEY = 'test:tryzscore:zset';
+var
+  lScore: Double;
+begin
+  FClient.Del([TEST_KEY]);
+  FClient.ZAdd(TEST_KEY, 0.0, 'zero');
+
+  Assert.IsTrue(FClient.TryZScore(TEST_KEY, 'zero', lScore), 'Il membro con score 0 esiste');
+  Assert.AreEqual(0.0, lScore, 0.0, 'Score 0');
+
+  Assert.IsFalse(FClient.TryZScore(TEST_KEY, 'assente', lScore), 'Il membro non esiste');
+  Assert.AreEqual(0.0, FClient.ZScore(TEST_KEY, 'assente'), 0.0, 'ZScore di un membro assente resta 0');
+
+  FClient.Del([TEST_KEY]);
+end;
+
+procedure TvmRedisClientTests.Test_ZScore_KeepsFullPrecision;
+const
+  TEST_KEY = 'test:zscore:precision';
+var
+  lExpected: Double;
+begin
+  // Tolleranza relativa di 9E-16: con sole 15 cifre 1/3 non la rispetta. Non è
+  // zero perché in Win64 la RTL può sbagliare gli ultimi bit
+  for lExpected in TArray<Double>.Create(1/3, 0.1 + 0.2, 1234567890.1234567, 1e-300, 9007199254740991) do
+  begin
+    FClient.ZAdd(TEST_KEY, lExpected, 'm');
+    Assert.IsTrue(Abs(FClient.ZScore(TEST_KEY, 'm') - lExpected) <= lExpected * 9E-16, 'Score alterato: ' + FloatToStr(lExpected));
+  end;
+
+  FClient.ZAdd(TEST_KEY, Double.PositiveInfinity, 'm');
+  Assert.IsTrue(FClient.ZScore(TEST_KEY, 'm').IsPositiveInfinity, 'Score infinito');
+
+  FClient.Del([TEST_KEY]);
+end;
+
+procedure TvmRedisClientTests.Test_IncrByFloat_StoresShortText;
+const
+  TEST_KEY = 'test:incrbyfloat:short';
+begin
+  FClient.Del([TEST_KEY]);
+
+  FClient.IncrByFloat(TEST_KEY, 0.1);
+  Assert.AreEqual('0.1', FClient.Get(TEST_KEY).AsString, 'Non dovrebbe diventare 0.10000000000000001');
+
+  FClient.Del([TEST_KEY]);
+end;
+
 procedure TvmRedisClientTests.Test_ZIncrBy_IncrementScore;
 const
   TEST_KEY = 'test:zincrby:zset';
@@ -2391,6 +2454,72 @@ begin
   Assert.IsFalse(lResult.IsNull, 'EXEC dopo UNWATCH dovrebbe riuscire');
 
   FClient.Del([WATCHED_KEY]);
+end;
+
+procedure TvmRedisClientTests.Test_Transaction_TypedMethods_ReturnNeutralValues;
+const
+  TEST_KEY = 'test:tx:neutral';
+var
+  lScore: Double;
+begin
+  FClient.Multi;
+  try
+    Assert.IsFalse(FClient.SetValue(TEST_KEY, '1'),       'SetValue');
+    Assert.AreEqual<Int64>(0, FClient.Incr(TEST_KEY),     'Incr');
+    Assert.IsFalse(FClient.HSet(TEST_KEY, 'f', 'v'),      'HSet');
+    Assert.IsFalse(FClient.HMSet(TEST_KEY, ['f', 'v']),   'HMSet');
+    Assert.IsFalse(FClient.ZAdd(TEST_KEY, 1.0, 'm'),      'ZAdd');
+    Assert.AreEqual(0.0, FClient.ZScore(TEST_KEY, 'm'), 0.0, 'ZScore');
+    Assert.IsFalse(FClient.TryZScore(TEST_KEY, 'm', lScore), 'TryZScore');
+    Assert.AreEqual(-1, FClient.ZRank(TEST_KEY, 'm'),     'ZRank');
+    Assert.AreEqual('', FClient.KeyType(TEST_KEY),        'KeyType');
+    Assert.AreEqual<Integer>(0, Length(FClient.SPop(TEST_KEY, 1)),      'SPop');
+    Assert.AreEqual<Integer>(0, Length(FClient.LRange(TEST_KEY, 0, -1)), 'LRange');
+    Assert.AreEqual<Int64>(0, FClient.Scan(0, '', 0).Cursor, 'Scan');
+
+    Assert.AreEqual('QUEUED', FClient.Get(TEST_KEY).AsString, 'Get restituisce la risposta del server');
+  finally
+    FClient.Discard;
+  end;
+end;
+
+procedure TvmRedisClientTests.Test_Transaction_ExecReturnsRealResults;
+const
+  TEST_KEY = 'test:tx:results';
+begin
+  FClient.Del([TEST_KEY]);
+
+  FClient.Multi;
+  FClient.SetValue(TEST_KEY, '41');
+  FClient.Incr(TEST_KEY);
+  FClient.LPush(TEST_KEY, ['x']);   // errore all'esecuzione: non è una lista
+
+  var lItems := FClient.Exec.AsArray;
+
+  Assert.AreEqual<Integer>(3, Length(lItems), 'Un risultato per comando');
+  Assert.AreEqual('OK', lItems[0].AsString, 'SET');
+  Assert.AreEqual<Int64>(42, lItems[1].AsInteger, 'INCR');
+  Assert.IsTrue(lItems[2].IsError, 'LPUSH su una stringa');
+
+  Assert.WillRaise(
+    procedure
+    begin
+      lItems[2].AsInteger;
+    end,
+    EvmRedisCommandException,
+    'Un comando fallito nella transazione non deve sembrare 0'
+  );
+
+  FClient.Del([TEST_KEY]);
+end;
+
+procedure TvmRedisClientTests.Test_Transaction_UnwatchInsideMulti;
+begin
+  FClient.Watch(['test:tx:unwatch']);
+  FClient.Multi;
+  FClient.Unwatch;   // accodato, non deve sollevare eccezioni
+
+  Assert.AreEqual<Integer>(1, Length(FClient.Exec.AsArray), 'UNWATCH dovrebbe essere stato accodato');
 end;
 
 {$ENDREGION}

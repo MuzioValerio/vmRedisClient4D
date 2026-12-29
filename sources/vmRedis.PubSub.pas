@@ -29,6 +29,7 @@
    silenzio oltre ReadTimeout non termina più l'ascolto, e StopListening viene
    recepito entro LISTEN_POLL_MS (#5). Disconnect aspetta la fine
    dell'ascolto prima di chiudere il socket (parte di #19)
+ - Updated:   29/12/2026 - una risposta malformata chiude la connessione (#17)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub;
@@ -114,6 +115,7 @@ type
     procedure SendCommand(const aParts: array of string);
     procedure ProcessMessage(const aMessage: TvmRedisPubSubMessage);
     procedure WaitListenerDone;
+    function  ReadResponse: IvmRedisResponse;
   private
     procedure Connect;
     procedure Disconnect;
@@ -382,6 +384,20 @@ begin
     end;
 end;
 
+function TvmRedisPubSubClient.ReadResponse: IvmRedisResponse;
+begin
+  try
+    Result := FParser.Parse;
+  except
+    on E: EvmRedisProtocolException do
+    begin
+      // Non si sa dove comincia il messaggio successivo
+      FTransport.Disconnect;
+      raise;
+    end;
+  end;
+end;
+
 procedure TvmRedisPubSubClient.StartListening;
 begin
   if FIsListening then 
@@ -408,7 +424,7 @@ begin
         if not FTransport.WaitForData(LISTEN_POLL_MS) then
           Continue;
 
-        var lResponse := FParser.Parse;
+        var lResponse := ReadResponse;
         if not lResponse.IsNull then
           ProcessMessage(ParsePubSubMessage(lResponse));
       except
@@ -490,7 +506,16 @@ begin
   if not IsConnected then 
     raise EvmRedisConnectionException.Create('Publisher non connesso');
   FTransport.SendCommand(aParts);
-  Result := FParser.Parse;
+  try
+    Result := FParser.Parse;
+  except
+    on E: EvmRedisProtocolException do
+    begin
+      FTransport.Disconnect;
+      raise;
+    end;
+  end;
+
   if Result.IsError then 
     raise EvmRedisCommandException.Create(Result.GetErrorMessage);
 end;

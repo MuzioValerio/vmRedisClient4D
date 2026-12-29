@@ -3,7 +3,7 @@
 ![Delphi](https://img.shields.io/badge/Delphi-12%2B-red)
 ![Redis](https://img.shields.io/badge/Redis-7.x%20%7C%208.x-red)
 ![DUnitX](https://img.shields.io/badge/Framework-DUnitX-blue)
-![Test](https://img.shields.io/badge/Test-177%20%E2%9C%85-brightgreen)
+![Test](https://img.shields.io/badge/Test-233%20%E2%9C%85-brightgreen)
 ![Status](https://img.shields.io/badge/Status-All%20Passing-brightgreen)
 
 Suite di test DUnitX completa per **vmRedisClient**, un client Redis nativo scritto in Delphi con supporto a Redis 7.x e 8.x.
@@ -16,13 +16,13 @@ Suite di test DUnitX completa per **vmRedisClient**, un client Redis nativo scri
 
 | Fixture | Test | Esito |
 |---|---|---|
-| `TvmRedisClientTests` | 128 | ✅ Tutti superati |
-| `TvmRedisPoolTests` | 26 | ✅ Tutti superati |
-| `TvmRedisPubSubTests` | 23 | ✅ Tutti superati |
-| **Totale** | **177** | ✅ **0 falliti / 0 errori** |
+| `TvmRedisClientTests` | 151 | ✅ Tutti superati |
+| `TvmRedisPoolTests` | 44 | ✅ Tutti superati |
+| `TvmRedisPubSubTests` | 27 | ✅ Tutti superati |
+| `TvmRedisProtocolTests` | 11 | ✅ Tutti superati |
+| **Totale** | **233** | ✅ **0 falliti / 0 errori** |
 
-> Ultima esecuzione con Transport Synapse: 2026-04-06 — Durata totale: \~88 secondi<br>
-> Ultima esecuzione con Transport Grijjy Foundation: 2026-04-06 — Durata totale: \~113 secondi
+> Ultima esecuzione: 2026-12-29, Win32, con i transport `synapse`, `rtl`, `indy` e `grijjy`
 
 ---
 
@@ -47,9 +47,10 @@ unit_test/
 ├── RedisClientTests.dpr          # Programma principale della suite
 ├── RedisClientTests.dproj        # Progetto Delphi
 ├── vmRedis.Tests.Config.pas        # Transport e server dei test
-├── vmRedis.Client.Tests.pas        # Test per IvmRedisClient (128 test)
-├── vmRedis.Pool.Tests.pas          # Test per il connection pool (26 test)
-└── vmRedis.PubSub.Tests.pas        # Test per Pub/Sub (23 test)
+├── vmRedis.Client.Tests.pas        # Test per IvmRedisClient (151 test)
+├── vmRedis.Pool.Tests.pas          # Test per il connection pool (44 test)
+├── vmRedis.PubSub.Tests.pas        # Test per Pub/Sub (27 test)
+└── vmRedis.Protocol.Tests.pas      # Risposte malformate e conversioni, senza server (11 test)
 ```
 
 Il progetto fa riferimento alle unit del client Redis nella cartella `..\sources\`.
@@ -109,7 +110,7 @@ Il runner mostra un banner, attende la pressione di INVIO, esegue tutti i test e
 
 ---
 
-## Fixture 1 — `TvmRedisClientTests` (128 test)
+## Fixture 1 — `TvmRedisClientTests` (151 test)
 
 Test completi per `IvmRedisClient`, organizzati per categoria.
 
@@ -220,7 +221,7 @@ Verifica eccezioni su: chiave vuota, scadenza negativa, array vuoto.
 
 ---
 
-## Fixture 2 — `TvmRedisPoolTests` (26 test)
+## Fixture 2 — `TvmRedisPoolTests` (44 test)
 
 Test per il connection pool thread-safe.
 
@@ -286,7 +287,7 @@ Test per il connection pool thread-safe.
 
 ---
 
-## Fixture 3 — `TvmRedisPubSubTests` (23 test)
+## Fixture 3 — `TvmRedisPubSubTests` (27 test)
 
 Test per il sistema Pub/Sub, publisher, subscriber, pattern e thread listener.
 

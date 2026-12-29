@@ -660,7 +660,8 @@ lClient.ZAdd('zset', 100.5, 'player1');
 lCount := lClient.ZAddOpt('zset', 200.0, 'player1', rzaGT, True);
 
 lClient.ZRem('zset', ['player1']);
-lScore := lClient.ZScore('zset', 'player2');
+lScore := lClient.ZScore('zset', 'player2');           // 0.0 if the member does not exist
+lFound := lClient.TryZScore('zset', 'player2', lScore); // False if the member does not exist
 lDbl   := lClient.ZIncrBy('zset', 10.0, 'player2');
 lCount := lClient.ZCard('zset');
 lCount := lClient.ZCount('zset', '50', '+inf');
@@ -708,6 +709,27 @@ try
 finally
   lClient.Unwatch;
 end;
+```
+
+Between `Multi` and `Exec` commands are only queued and their results do not exist yet: they all come from `Exec`, in command order. Meanwhile:
+
+| The method returns | Value inside `MULTI` |
+|---|---|
+| `Boolean` | `False` |
+| A number | `0` (`-1` for `ZRank` and `ZRevRank`) |
+| `string` | `''` |
+| `TArray<...>`, `TvmRedisScanResult` | Empty |
+| `IvmRedisResponse` | The server's `QUEUED` reply |
+
+So a `False` from `SetValue` inside `MULTI` is not an error. If the server rejects a command, `EvmRedisCommandException` is raised; if it replies with anything other than `QUEUED`, `EvmRedisProtocolException` is raised and the connection is closed.
+
+```delphi
+lClient.Multi;
+lClient.SetValue('key', '41');
+lClient.Incr('key');
+
+lItems := lClient.Exec.AsArray;
+WriteLn(lItems[1].AsInteger);   // 42
 ```
 
 ### Server/Admin Commands
@@ -1411,6 +1433,10 @@ except
 end;
 ```
 
+After an `EvmRedisProtocolException` raised by a command the connection is closed, because the start of the next reply is no longer known: call `Connect` again to resume.
+
+`AsInteger` returns `0` only for a null reply (use `IsNull` to tell). If the text is not an integer it raises `EvmRedisProtocolException`, and on an error contained in the results of `Exec` or of a pipeline it raises `EvmRedisCommandException`.
+
 ---
 
 ## ⚙️ Advanced Configuration
@@ -1512,6 +1538,7 @@ WriteLn(lConfig.ToConnectionString);
 - [x] **Renamed units and types** — `vmRedis.` prefix on units and `vm` on public types, to coexist with `delphiredisclient` (see [Migrating from 2.1](#-migrating-from-21))
 - [x] **RTL and Indy transports** — no external libraries; SSL/TLS for Indy through TaurusTLS
 - [x] **Transport base class** — `TvmRedisBufferedTransport`: the connection is closed after a timeout
+- [x] **No hidden errors** — malformed replies, `AsInteger` on text and commands inside `MULTI` no longer return misleading values; `TryZScore`
 
 ### Planned
 - [ ] Redis Streams (XADD, XREAD, XGROUP, XACK)

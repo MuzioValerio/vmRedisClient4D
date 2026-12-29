@@ -22,6 +22,8 @@
  History:
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - AsInteger solleva un'eccezione se la risposta non è
+   un numero, invece di restituire 0; null resta 0 (#17)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Response;
@@ -130,14 +132,20 @@ end;
 
 function TvmRedisResponse.AsInteger: Int64;
 begin
+  // Null (per esempio GET di una chiave inesistente) vale 0: si distingue con IsNull
   if FIsNull then
     Exit(0);
 
   case FDataType of
-    rdtInteger: Result := FIntValue;
-    rdtSimpleString, rdtBulkString: Result := StrToInt64Def(FRawValue, 0);
+    rdtInteger:
+      Result := FIntValue;
+    rdtSimpleString, rdtBulkString:
+      if not TryStrToInt64(FRawValue, Result) then
+        raise EvmRedisProtocolException.Create('La risposta non è un numero intero');
+    rdtError:
+      raise EvmRedisCommandException.Create(FRawValue);
   else
-    Result := 0;
+    raise EvmRedisProtocolException.CreateFmt('La risposta non è un numero intero: %s', [REDIS_TYPE_NAMES[FDataType]]);
   end;
 end;
 

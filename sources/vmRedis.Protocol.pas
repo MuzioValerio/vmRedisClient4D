@@ -25,6 +25,8 @@
                       IvmRedisDataReader spostato in vmRedis.Transport.Intf
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - numeri e lunghezze non validi sollevano
+   EvmRedisProtocolException invece di diventare 0 o null (#17)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Protocol;
@@ -45,6 +47,7 @@ type
   strict private
     FReader: IvmRedisDataReader;
     function RemoveFirstChar(const aLine: string): string;
+    function ParseLength(const aLine: string): Integer;
     function ParseSimpleString(const aLine: string): IvmRedisResponse;
     function ParseError(const aLine: string): IvmRedisResponse;
     function ParseInteger(const aLine: string): IvmRedisResponse;
@@ -122,8 +125,10 @@ end;
 
 function TvmRedisProtocolParser.ParseInteger(const aLine: string): IvmRedisResponse;
 begin
-  var lValueStr := RemoveFirstChar(aLine);
-  var lValue := StrToInt64Def(lValueStr, 0);
+  var lValue: Int64;
+  if not TryStrToInt64(RemoveFirstChar(aLine), lValue) then
+    raise EvmRedisProtocolException.CreateFmt('Intero RESP non valido: %s', [aLine]);
+
   Result := TvmRedisResponseBuilder.CreateInteger(lValue);
 end;
 
@@ -132,8 +137,7 @@ var
   lSize: Integer;
   lData: TBytes;
 begin
-  var lSizeStr := RemoveFirstChar(aLine);
-  lSize := StrToIntDef(lSizeStr, -1);
+  lSize := ParseLength(aLine);
 
   if lSize = -1 then
   begin
@@ -157,8 +161,7 @@ end;
 
 function TvmRedisProtocolParser.ParseArray(const aLine: string): IvmRedisResponse;
 begin
-  var lCountStr := RemoveFirstChar(aLine);
-  var lCount    := StrToIntDef(lCountStr, -1);
+  var lCount := ParseLength(aLine);
 
   if lCount = -1 then
   begin
@@ -171,6 +174,14 @@ begin
 
   for var I := 0 to lCount - 1 do
     lArrayResp.AddArrayItem(Parse);
+end;
+
+function TvmRedisProtocolParser.ParseLength(const aLine: string): Integer;
+begin
+  // Lunghezza di una bulk string o di un array: -1 significa null, gli altri
+  // valori negativi non esistono nel protocollo
+  if (not TryStrToInt(RemoveFirstChar(aLine), Result)) or (Result < -1) then
+    raise EvmRedisProtocolException.CreateFmt('Lunghezza RESP non valida: %s', [aLine]);
 end;
 
 function TvmRedisProtocolParser.RemoveFirstChar(const aLine: string): string;

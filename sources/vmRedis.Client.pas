@@ -35,6 +35,10 @@
  - Updated:   13/11/2026 - CreatePublisher e CreateSubscriber usano il provider del client (#8)
  - Updated:   29/12/2026 - ExecPipeline: se la lettura delle risposte fallisce
    la connessione viene chiusa (#4)
+ - Updated:   29/12/2026 - una risposta malformata chiude la connessione; float
+   convertiti fino a 17 cifre, inf compreso; TryZScore (#17).
+   Dentro MULTI si verifica che il server risponda QUEUED e i metodi tipizzati
+   restituiscono un valore neutro (ExecuteTyped); Unwatch ammesso in MULTI (#18)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client;
@@ -68,13 +72,15 @@ type
 
     // Helpers interni
     function  ExecuteAndParse(const aParts: array of string): IvmRedisResponse;
+    function  ExecuteTyped(const aParts: array of string): IvmRedisResponse;
+    function  IsQueuedInMulti(const aCommand: string): Boolean;
     procedure CheckConnection;
     procedure ValidateKey(const aKey: string);
     procedure ValidateKeys(const aKeys: array of string);
     function  ResponseToStringArray(aResponse: IvmRedisResponse): TArray<string>;
     function  BuildCommandArray(const aCmd, aKey: string; const aValues: array of string): TList<string>;
     function  FloatToRedis(aValue: Double): string;
-    function  RedisToFloat(const aStr: string): Double;
+    function  RedisToFloat(const aResponse: IvmRedisResponse): Double;
     function  ParseScanResponse(aResponse: IvmRedisResponse): TvmRedisScanResult;
     procedure TrackSessionState(const aParts: array of string; const aResponse: IvmRedisResponse);
   private
@@ -186,6 +192,7 @@ type
     function  ZAddOpt(const aKey: string; aScore: Double; const aMember: string; aOption: TvmRedisZAddOption; aCH: Boolean = False): Integer;
     function  ZRem(const aKey: string; const aMembers: array of string): Integer;
     function  ZScore(const aKey, aMember: string): Double;
+    function  TryZScore(const aKey, aMember: string; out aScore: Double): Boolean;
     function  ZIncrBy(const aKey: string; aIncrement: Double; const aMember: string): Double;
     function  ZCard(const aKey: string): Integer;
     function  ZCount(const aKey, aMin, aMax: string): Integer;
@@ -246,7 +253,7 @@ type
 implementation
 
 uses
-  System.Math, System.DateUtils;
+  System.Math, System.DateUtils, System.StrUtils;
 
 { TvmRedisClient }
 
@@ -283,29 +290,51 @@ end;
 
 function TvmRedisClient.FloatToRedis(aValue: Double): string;
 begin
-  var lFS := TFormatSettings.Create('en-US');
-  Result := FloatToStr(aValue, lFS);
+  // 15 cifre bastano quasi sempre e danno il testo più corto (0.1). Se
+  // rileggendole non si ottiene lo stesso valore ne servono 17. In Win64 le
+  // conversioni della RTL possono comunque sbagliare gli ultimi bit
+  Result := FloatToStrF(aValue, ffGeneral, 15, 0, TFormatSettings.Invariant);
+
+  var lCheck: Double;
+  if (not TryStrToFloat(Result, lCheck, TFormatSettings.Invariant)) or (lCheck <> aValue) then
+    Result := FloatToStrF(aValue, ffGeneral, 17, 0, TFormatSettings.Invariant);
 end;
 
-function TvmRedisClient.RedisToFloat(const aStr: string): Double;
+function TvmRedisClient.RedisToFloat(const aResponse: IvmRedisResponse): Double;
 begin
-  var lFS := TFormatSettings.Create('en-US');
-  Result := StrToFloatDef(aStr, 0.0, lFS);
+  if aResponse.IsNull then
+    Exit(0.0);
+
+  var lText := aResponse.AsString;
+
+  // Gli score di un sorted set possono essere infiniti
+  if SameText(lText, 'inf') or SameText(lText, '+inf') then
+    Exit(Double.PositiveInfinity);
+
+  if SameText(lText, '-inf') then
+    Exit(Double.NegativeInfinity);
+
+  if not TryStrToFloat(lText, Result, TFormatSettings.Invariant) then
+    raise EvmRedisProtocolException.CreateFmt('La risposta non è un numero: %s', [lText]);
 end;
 
 function TvmRedisClient.ParseScanResponse(aResponse: IvmRedisResponse): TvmRedisScanResult;
 begin
+  Result.Cursor := 0;
+  Result.Items  := nil;
+
+  // Comando accodato in MULTI
+  if aResponse.IsNull then
+    Exit;
+
+  // Il cursore 0 significa "scansione finita": una risposta inattesa non deve
+  // sembrare la fine dei dati
   var lItems := aResponse.AsArray;
-  if Length(lItems) >= 2 then
-  begin
-    Result.Cursor := StrToInt64Def(lItems[0].AsString, 0);
-    Result.Items  := ResponseToStringArray(lItems[1]);
-  end
-  else
-  begin
-    Result.Cursor := 0;
-    SetLength(Result.Items, 0);
-  end;
+  if Length(lItems) < 2 then
+    raise EvmRedisProtocolException.Create('Risposta SCAN non valida');
+
+  Result.Cursor := lItems[0].AsInteger;
+  Result.Items  := ResponseToStringArray(lItems[1]);
 end;
 
 function TvmRedisClient.BuildCommandArray(const aCmd, aKey: string; const aValues: array of string): TList<string>;
@@ -350,16 +379,55 @@ begin
     ValidateKey(aKeys[I]);
 end;
 
+function TvmRedisClient.IsQueuedInMulti(const aCommand: string): Boolean;
+begin
+  // Dentro MULTI il server accoda tutto tranne questi comandi
+  Result := not MatchText(aCommand, ['MULTI', 'EXEC', 'DISCARD', 'WATCH', 'RESET', 'QUIT']);
+end;
+
 function TvmRedisClient.ExecuteAndParse(const aParts: array of string): IvmRedisResponse;
 begin
   CheckConnection;
+
+  // Va letto prima dell'invio: TrackSessionState può cambiare FInTransaction
+  var lMustQueue := FInTransaction and IsQueuedInMulti(aParts[0]);
+
   FTransport.SendCommand(aParts);
-  Result := FParser.Parse;
+  try
+    Result := FParser.Parse;
+  except
+    on E: EvmRedisProtocolException do
+    begin
+      // Non si sa dove comincia la risposta successiva: la connessione non è
+      // più utilizzabile (#17)
+      Disconnect;
+      raise;
+    end;
+  end;
 
   TrackSessionState(aParts, Result);
 
   if Result.IsError then
     raise EvmRedisCommandException.Create(Result.GetErrorMessage);
+
+  if lMustQueue and ((Result.DataType <> rdtSimpleString) or (Result.RawValue <> 'QUEUED')) then
+  begin
+    // Client e server non concordano sulla transazione: il comando potrebbe
+    // essere già stato eseguito (#18)
+    Disconnect;
+    raise EvmRedisProtocolException.CreateFmt('%s dentro MULTI: attesa la risposta QUEUED', [aParts[0]]);
+  end;
+end;
+
+// Per i metodi che restituiscono un tipo Delphi. Dentro MULTI il risultato non
+// esiste ancora (arriva da Exec): restituisce null, che le conversioni
+// trasformano nel valore neutro: False, 0, '' o array vuoto (#18)
+function TvmRedisClient.ExecuteTyped(const aParts: array of string): IvmRedisResponse;
+begin
+  Result := ExecuteAndParse(aParts);
+
+  if FInTransaction then
+    Result := TvmRedisResponseBuilder.CreateNullBulkString;
 end;
 
 procedure TvmRedisClient.TrackSessionState(const aParts: array of string; const aResponse: IvmRedisResponse);
@@ -465,7 +533,7 @@ end;
 function TvmRedisClient.Ping: Boolean;
 begin
   try
-    var lResponse := ExecuteAndParse(['PING']);
+    var lResponse := ExecuteTyped(['PING']);
     Result := lResponse.AsString = 'PONG';
   except
     Result := False;
@@ -554,7 +622,7 @@ end;
 function TvmRedisClient.SetValue(const aKey, aValue: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['SET', aKey, aValue]).AsString = 'OK'; 
+  Result := ExecuteTyped(['SET', aKey, aValue]).AsString = 'OK'; 
 end;
 
 function TvmRedisClient.SetEx(const aKey, aValue: string; aSeconds: Integer): Boolean;
@@ -562,7 +630,7 @@ begin
   ValidateKey(aKey);
   if aSeconds <= 0 then 
     raise EvmRedisValidationException.Create('I secondi devono essere > 0');
-  Result := ExecuteAndParse(['SETEX', aKey, IntToStr(aSeconds), aValue]).AsString = 'OK';
+  Result := ExecuteTyped(['SETEX', aKey, IntToStr(aSeconds), aValue]).AsString = 'OK';
 end;
 
 function TvmRedisClient.PSetEx(const aKey, aValue: string; aMilliseconds: Int64): Boolean;
@@ -570,13 +638,13 @@ begin
   ValidateKey(aKey);
   if aMilliseconds <= 0 then 
     raise EvmRedisValidationException.Create('I millisecondi devono essere > 0');
-  Result := ExecuteAndParse(['PSETEX', aKey, IntToStr(aMilliseconds), aValue]).AsString = 'OK';
+  Result := ExecuteTyped(['PSETEX', aKey, IntToStr(aMilliseconds), aValue]).AsString = 'OK';
 end;
 
 function TvmRedisClient.SetNX(const aKey, aValue: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['SETNX', aKey, aValue]).AsInteger = 1; 
+  Result := ExecuteTyped(['SETNX', aKey, aValue]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.GetEx(const aKey: string; aSeconds: Integer): IvmRedisResponse;
@@ -612,7 +680,7 @@ begin
   try
     lCmd.Add('MGET');
     for var K in aKeys do lCmd.Add(K);
-      Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+      Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -628,7 +696,7 @@ begin
   try
     lCmd.Add('MSET');
     for var S in aPairs do lCmd.Add(S);
-      Result := ExecuteAndParse(lCmd.ToArray).AsString = 'OK';
+      Result := ExecuteTyped(lCmd.ToArray).AsString = 'OK';
   finally 
     lCmd.Free; 
   end;
@@ -643,7 +711,7 @@ begin
     lCmd.Add('MSETNX');
     for var S in aPairs do
       lCmd.Add(S);
-      Result := ExecuteAndParse(lCmd.ToArray).AsInteger = 1;
+      Result := ExecuteTyped(lCmd.ToArray).AsInteger = 1;
   finally
     lCmd.Free;
   end;
@@ -657,7 +725,7 @@ begin
     lCmd.Add('DEL');
     for var K in aKeys do
       lCmd.Add(K);
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally
     lCmd.Free;
   end;
@@ -671,7 +739,7 @@ begin
     lCmd.Add('UNLINK');
     for var K in aKeys do
       lCmd.Add(K);
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally
     lCmd.Free;
   end;
@@ -685,7 +753,7 @@ begin
     lCmd.Add('EXISTS');
     for var K in aKeys do
       lCmd.Add(K);
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally
     lCmd.Free;
   end;
@@ -694,78 +762,78 @@ end;
 function TvmRedisClient.Expire(const aKey: string; aSeconds: Integer): Boolean;
 begin
   ValidateKey(aKey);
-  Result := ExecuteAndParse(['EXPIRE', aKey, IntToStr(aSeconds)]).AsInteger = 1;
+  Result := ExecuteTyped(['EXPIRE', aKey, IntToStr(aSeconds)]).AsInteger = 1;
 end;
 
 function TvmRedisClient.PExpire(const aKey: string; aMilliseconds: Int64): Boolean;
 begin
   ValidateKey(aKey);
-  Result := ExecuteAndParse(['PEXPIRE', aKey, IntToStr(aMilliseconds)]).AsInteger = 1;
+  Result := ExecuteTyped(['PEXPIRE', aKey, IntToStr(aMilliseconds)]).AsInteger = 1;
 end;
 
 function TvmRedisClient.ExpireAt(const aKey: string; aUnixTimestamp: Int64): Boolean;
 begin
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['EXPIREAT', aKey, IntToStr(aUnixTimestamp)]).AsInteger = 1; 
+  Result := ExecuteTyped(['EXPIREAT', aKey, IntToStr(aUnixTimestamp)]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.PExpireAt(const aKey: string; aUnixTimestampMs: Int64): Boolean;
 begin
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['PEXPIREAT', aKey, IntToStr(aUnixTimestampMs)]).AsInteger = 1; 
+  Result := ExecuteTyped(['PEXPIREAT', aKey, IntToStr(aUnixTimestampMs)]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.Persist(const aKey: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['PERSIST', aKey]).AsInteger = 1; 
+  Result := ExecuteTyped(['PERSIST', aKey]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.TTL(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['TTL', aKey]).AsInteger; 
+  Result := ExecuteTyped(['TTL', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.PTTL(const aKey: string): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['PTTL', aKey]).AsInteger; 
+  Result := ExecuteTyped(['PTTL', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.ExpireTime(const aKey: string): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['EXPIRETIME', aKey]).AsInteger; 
+  Result := ExecuteTyped(['EXPIRETIME', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.PExpireTime(const aKey: string): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['PEXPIRETIME', aKey]).AsInteger; 
+  Result := ExecuteTyped(['PEXPIRETIME', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.KeyType(const aKey: string): string;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['TYPE', aKey]).AsString; 
+  Result := ExecuteTyped(['TYPE', aKey]).AsString; 
 end;
 
 function TvmRedisClient.Rename(const aKey, aNewKey: string): Boolean;
 begin
   ValidateKey(aKey); ValidateKey(aNewKey);
-  Result := ExecuteAndParse(['RENAME', aKey, aNewKey]).AsString = 'OK';
+  Result := ExecuteTyped(['RENAME', aKey, aNewKey]).AsString = 'OK';
 end;
 
 function TvmRedisClient.RenameNX(const aKey, aNewKey: string): Boolean;
 begin
   ValidateKey(aKey); ValidateKey(aNewKey);
-  Result := ExecuteAndParse(['RENAMENX', aKey, aNewKey]).AsInteger = 1;
+  Result := ExecuteTyped(['RENAMENX', aKey, aNewKey]).AsInteger = 1;
 end;
 
 function TvmRedisClient.RandomKey: string;
 begin
-  var lResp := ExecuteAndParse(['RANDOMKEY']);
+  var lResp := ExecuteTyped(['RANDOMKEY']);
   if lResp.IsNull then 
     Result := '' 
   else 
@@ -776,9 +844,9 @@ function TvmRedisClient.Copy(const aSrcKey, aDstKey: string; aReplace: Boolean):
 begin
   ValidateKey(aSrcKey); ValidateKey(aDstKey);
   if aReplace then
-    Result := ExecuteAndParse(['COPY', aSrcKey, aDstKey, 'REPLACE']).AsInteger = 1
+    Result := ExecuteTyped(['COPY', aSrcKey, aDstKey, 'REPLACE']).AsInteger = 1
   else
-    Result := ExecuteAndParse(['COPY', aSrcKey, aDstKey]).AsInteger = 1;
+    Result := ExecuteTyped(['COPY', aSrcKey, aDstKey]).AsInteger = 1;
 end;
 
 function TvmRedisClient.Keys(const aPattern: string): TArray<string>;
@@ -787,7 +855,7 @@ begin
     raise EvmRedisValidationException.Create('Il pattern non può essere vuoto');
   if Assigned(FLogger) then 
     FLogger.LogWarning('KEYS è bloccante in produzione. Preferire SCAN.');
-  Result := ResponseToStringArray(ExecuteAndParse(['KEYS', aPattern]));
+  Result := ResponseToStringArray(ExecuteTyped(['KEYS', aPattern]));
 end;
 
 function TvmRedisClient.Scan(aCursor: Int64; const aPattern: string; aCount: Integer): TvmRedisScanResult;
@@ -809,7 +877,7 @@ begin
       lCmd.Add(IntToStr(aCount));
     end;
 
-    Result := ParseScanResponse(ExecuteAndParse(lCmd.ToArray));
+    Result := ParseScanResponse(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -822,55 +890,55 @@ end;
 function TvmRedisClient.Append(const aKey, aValue: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['APPEND', aKey, aValue]).AsInteger; 
+  Result := ExecuteTyped(['APPEND', aKey, aValue]).AsInteger; 
 end;
 
 function TvmRedisClient.Incr(const aKey: string): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['INCR', aKey]).AsInteger; 
+  Result := ExecuteTyped(['INCR', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.IncrBy(const aKey: string; aIncrement: Int64): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['INCRBY', aKey, IntToStr(aIncrement)]).AsInteger;
+  Result := ExecuteTyped(['INCRBY', aKey, IntToStr(aIncrement)]).AsInteger;
 end;
 
 function TvmRedisClient.IncrByFloat(const aKey: string; aIncrement: Double): Double;
 begin
   ValidateKey(aKey);
-  Result := RedisToFloat(ExecuteAndParse(['INCRBYFLOAT', aKey, FloatToRedis(aIncrement)]).AsString);
+  Result := RedisToFloat(ExecuteTyped(['INCRBYFLOAT', aKey, FloatToRedis(aIncrement)]));
 end;
 
 function TvmRedisClient.Decr(const aKey: string): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['DECR', aKey]).AsInteger; 
+  Result := ExecuteTyped(['DECR', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.DecrBy(const aKey: string; aDecrement: Int64): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['DECRBY', aKey, IntToStr(aDecrement)]).AsInteger; 
+  Result := ExecuteTyped(['DECRBY', aKey, IntToStr(aDecrement)]).AsInteger; 
 end;
 
 function TvmRedisClient.StrLen(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['STRLEN', aKey]).AsInteger; 
+  Result := ExecuteTyped(['STRLEN', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.SetRange(const aKey: string; aOffset: Integer; const aValue: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['SETRANGE', aKey, IntToStr(aOffset), aValue]).AsInteger; 
+  Result := ExecuteTyped(['SETRANGE', aKey, IntToStr(aOffset), aValue]).AsInteger; 
 end;
 
 function TvmRedisClient.GetRange(const aKey: string; aStart, aEnd: Integer): string;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['GETRANGE', aKey, IntToStr(aStart), IntToStr(aEnd)]).AsString; 
+  Result := ExecuteTyped(['GETRANGE', aKey, IntToStr(aStart), IntToStr(aEnd)]).AsString; 
 end;
 
 // ===========================================================================
@@ -882,7 +950,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('LPUSH', aKey, aValues); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -893,7 +961,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('RPUSH', aKey, aValues); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -904,7 +972,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('LPUSHX', aKey, aValues); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -915,7 +983,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('RPUSHX', aKey, aValues); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -936,13 +1004,13 @@ end;
 function TvmRedisClient.LLen(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['LLEN', aKey]).AsInteger; 
+  Result := ExecuteTyped(['LLEN', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.LRange(const aKey: string; aStart, aStop: Integer): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['LRANGE', aKey, IntToStr(aStart), IntToStr(aStop)])); 
+  Result := ResponseToStringArray(ExecuteTyped(['LRANGE', aKey, IntToStr(aStart), IntToStr(aStop)])); 
 end;
 
 function TvmRedisClient.LIndex(const aKey: string; aIndex: Integer): IvmRedisResponse;
@@ -954,7 +1022,7 @@ end;
 function TvmRedisClient.LSet(const aKey: string; aIndex: Integer; const aValue: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['LSET', aKey, IntToStr(aIndex), aValue]).AsString = 'OK'; 
+  Result := ExecuteTyped(['LSET', aKey, IntToStr(aIndex), aValue]).AsString = 'OK'; 
 end;
 
 function TvmRedisClient.LInsert(const aKey: string; aBefore: Boolean; const aPivot, aValue: string): Integer;
@@ -963,19 +1031,19 @@ begin
   var lPos := 'AFTER'; 
   if aBefore then 
     lPos := 'BEFORE';
-  Result := ExecuteAndParse(['LINSERT', aKey, lPos, aPivot, aValue]).AsInteger;
+  Result := ExecuteTyped(['LINSERT', aKey, lPos, aPivot, aValue]).AsInteger;
 end;
 
 function TvmRedisClient.LRem(const aKey: string; aCount: Integer; const aValue: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['LREM', aKey, IntToStr(aCount), aValue]).AsInteger; 
+  Result := ExecuteTyped(['LREM', aKey, IntToStr(aCount), aValue]).AsInteger; 
 end;
 
 function TvmRedisClient.LTrim(const aKey: string; aStart, aStop: Integer): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['LTRIM', aKey, IntToStr(aStart), IntToStr(aStop)]).AsString = 'OK'; 
+  Result := ExecuteTyped(['LTRIM', aKey, IntToStr(aStart), IntToStr(aStop)]).AsString = 'OK'; 
 end;
 
 function TvmRedisClient.LMove(const aSrc, aDst: string; aSrcLeft, aDstLeft: Boolean): IvmRedisResponse;
@@ -999,7 +1067,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('SADD', aKey, aMembers); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -1010,7 +1078,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('SREM', aKey, aMembers); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end; 
@@ -1019,13 +1087,13 @@ end;
 function TvmRedisClient.SMembers(const aKey: string): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['SMEMBERS', aKey])); 
+  Result := ResponseToStringArray(ExecuteTyped(['SMEMBERS', aKey])); 
 end;
 
 function TvmRedisClient.SIsMember(const aKey, aMember: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['SISMEMBER', aKey, aMember]).AsInteger = 1; 
+  Result := ExecuteTyped(['SISMEMBER', aKey, aMember]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.SMIsMember(const aKey: string; const aMembers: array of string): TArray<Boolean>;
@@ -1033,7 +1101,7 @@ begin
   ValidateKey(aKey);
   var lCmd := BuildCommandArray('SMISMEMBER', aKey, aMembers);
   try
-    var lResp := ExecuteAndParse(lCmd.ToArray);
+    var lResp := ExecuteTyped(lCmd.ToArray);
     var lItems := lResp.AsArray;
     SetLength(Result, Length(lItems));
     for var I := 0 to High(lItems) do
@@ -1046,7 +1114,7 @@ end;
 function TvmRedisClient.SCard(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['SCARD', aKey]).AsInteger; 
+  Result := ExecuteTyped(['SCARD', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.SPop(const aKey: string; aCount: Integer): TArray<string>;
@@ -1054,7 +1122,7 @@ begin
   ValidateKey(aKey);
   if aCount = 1 then
   begin
-    var lResp := ExecuteAndParse(['SPOP', aKey]);
+    var lResp := ExecuteTyped(['SPOP', aKey]);
     if lResp.IsNull then 
       SetLength(Result, 0)
     else 
@@ -1064,7 +1132,7 @@ begin
     end;
   end
   else
-    Result := ResponseToStringArray(ExecuteAndParse(['SPOP', aKey, IntToStr(aCount)]));
+    Result := ResponseToStringArray(ExecuteTyped(['SPOP', aKey, IntToStr(aCount)]));
 end;
 
 function TvmRedisClient.SRandMember(const aKey: string; aCount: Integer): TArray<string>;
@@ -1072,7 +1140,7 @@ begin
   ValidateKey(aKey);
   if aCount = 1 then
   begin
-    var lResp := ExecuteAndParse(['SRANDMEMBER', aKey]);
+    var lResp := ExecuteTyped(['SRANDMEMBER', aKey]);
     if lResp.IsNull 
     then 
       SetLength(Result, 0)
@@ -1083,14 +1151,14 @@ begin
     end;
   end
   else
-    Result := ResponseToStringArray(ExecuteAndParse(['SRANDMEMBER', aKey, IntToStr(aCount)]));
+    Result := ResponseToStringArray(ExecuteTyped(['SRANDMEMBER', aKey, IntToStr(aCount)]));
 end;
 
 function TvmRedisClient.SMove(const aSrc, aDst, aMember: string): Boolean;
 begin 
   ValidateKey(aSrc); 
   ValidateKey(aDst); 
-  Result := ExecuteAndParse(['SMOVE', aSrc, aDst, aMember]).AsInteger = 1; 
+  Result := ExecuteTyped(['SMOVE', aSrc, aDst, aMember]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.SUnion(const aKeys: array of string): TArray<string>;
@@ -1101,7 +1169,7 @@ begin
     lCmd.Add('SUNION'); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1117,7 +1185,7 @@ begin
     lCmd.Add(aDst); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally 
     lCmd.Free; 
   end;
@@ -1131,7 +1199,7 @@ begin
     lCmd.Add('SINTER'); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1147,7 +1215,7 @@ begin
     lCmd.Add(aDst); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally 
     lCmd.Free; 
   end;
@@ -1161,7 +1229,7 @@ begin
     lCmd.Add('SDIFF'); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1177,7 +1245,7 @@ begin
     lCmd.Add(aDst); 
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally
     lCmd.Free; 
   end;
@@ -1199,7 +1267,7 @@ begin
       lCmd.Add('COUNT'); 
       lCmd.Add(IntToStr(aCount)); 
     end;
-    Result := ParseScanResponse(ExecuteAndParse(lCmd.ToArray));
+    Result := ParseScanResponse(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1214,7 +1282,7 @@ begin
   ValidateKey(aKey);
   if aField = '' then 
     raise EvmRedisValidationException.Create('Il campo non può essere vuoto');
-  Result := ExecuteAndParse(['HSET', aKey, aField, aValue]).AsInteger >= 0;
+  Result := not ExecuteTyped(['HSET', aKey, aField, aValue]).IsNull;
 end;
 
 function TvmRedisClient.HGet(const aKey, aField: string): IvmRedisResponse;
@@ -1228,7 +1296,7 @@ end;
 function TvmRedisClient.HGetAll(const aKey: string): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['HGETALL', aKey])); 
+  Result := ResponseToStringArray(ExecuteTyped(['HGETALL', aKey])); 
 end;
 
 function TvmRedisClient.HMGet(const aKey: string; const aFields: array of string): TArray<string>;
@@ -1238,7 +1306,7 @@ begin
     raise EvmRedisValidationException.Create('Specificare almeno un campo');
   var lCmd := BuildCommandArray('HMGET', aKey, aFields);
   try 
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray)); 
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray)); 
   finally 
     lCmd.Free; 
   end;
@@ -1251,7 +1319,7 @@ begin
     raise EvmRedisValidationException.Create('Specificare coppie campo/valore in numero pari');
   var lCmd := BuildCommandArray('HSET', aKey, aPairs);
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger >= 0; 
+    Result := not ExecuteTyped(lCmd.ToArray).IsNull; 
   finally 
     lCmd.Free; 
   end;
@@ -1264,7 +1332,7 @@ begin
     raise EvmRedisValidationException.Create('Specificare almeno un campo');
   var lCmd := BuildCommandArray('HDEL', aKey, aFields);
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally 
     lCmd.Free; 
   end;
@@ -1273,37 +1341,37 @@ end;
 function TvmRedisClient.HExists(const aKey, aField: string): Boolean;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['HEXISTS', aKey, aField]).AsInteger = 1; 
+  Result := ExecuteTyped(['HEXISTS', aKey, aField]).AsInteger = 1; 
 end;
 
 function TvmRedisClient.HKeys(const aKey: string): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['HKEYS', aKey])); 
+  Result := ResponseToStringArray(ExecuteTyped(['HKEYS', aKey])); 
 end;
 
 function TvmRedisClient.HVals(const aKey: string): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['HVALS', aKey])); 
+  Result := ResponseToStringArray(ExecuteTyped(['HVALS', aKey])); 
 end;
 
 function TvmRedisClient.HLen(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['HLEN', aKey]).AsInteger; 
+  Result := ExecuteTyped(['HLEN', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.HIncrBy(const aKey, aField: string; aIncrement: Int64): Int64;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['HINCRBY', aKey, aField, IntToStr(aIncrement)]).AsInteger; 
+  Result := ExecuteTyped(['HINCRBY', aKey, aField, IntToStr(aIncrement)]).AsInteger; 
 end;
 
 function TvmRedisClient.HIncrByFloat(const aKey, aField: string; aIncrement: Double): Double;
 begin 
   ValidateKey(aKey); 
-  Result := RedisToFloat(ExecuteAndParse(['HINCRBYFLOAT', aKey, aField, FloatToRedis(aIncrement)]).AsString); 
+  Result := RedisToFloat(ExecuteTyped(['HINCRBYFLOAT', aKey, aField, FloatToRedis(aIncrement)])); 
 end;
 
 function TvmRedisClient.HRandField(const aKey: string; aCount: Integer): TArray<string>;
@@ -1311,7 +1379,7 @@ begin
   ValidateKey(aKey);
   if aCount = 1 then
   begin
-    var lResp := ExecuteAndParse(['HRANDFIELD', aKey]);
+    var lResp := ExecuteTyped(['HRANDFIELD', aKey]);
     if lResp.IsNull then 
       SetLength(Result, 0)
     else 
@@ -1321,7 +1389,7 @@ begin
     end;
   end
   else
-    Result := ResponseToStringArray(ExecuteAndParse(['HRANDFIELD', aKey, IntToStr(aCount)]));
+    Result := ResponseToStringArray(ExecuteTyped(['HRANDFIELD', aKey, IntToStr(aCount)]));
 end;
 
 function TvmRedisClient.HScan(const aKey: string; aCursor: Int64; const aPattern: string; aCount: Integer): TvmRedisScanResult;
@@ -1342,7 +1410,7 @@ begin
       lCmd.Add('COUNT'); 
       lCmd.Add(IntToStr(aCount)); 
     end;
-    Result := ParseScanResponse(ExecuteAndParse(lCmd.ToArray));
+    Result := ParseScanResponse(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1357,7 +1425,7 @@ begin
   ValidateKey(aKey);
   if aMember = '' then 
     raise EvmRedisValidationException.Create('Il membro non può essere vuoto');
-  Result := ExecuteAndParse(['ZADD', aKey, FloatToRedis(aScore), aMember]).AsInteger >= 0;
+  Result := not ExecuteTyped(['ZADD', aKey, FloatToRedis(aScore), aMember]).IsNull;
 end;
 
 function TvmRedisClient.ZAddOpt(const aKey: string; aScore: Double; const aMember: string; aOption: TvmRedisZAddOption; aCH: Boolean): Integer;
@@ -1377,7 +1445,7 @@ begin
       lCmd.Add('CH');
     lCmd.Add(FloatToRedis(aScore)); 
     lCmd.Add(aMember);
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally 
     lCmd.Free; 
   end;
@@ -1390,7 +1458,7 @@ begin
     raise EvmRedisValidationException.Create('Specificare almeno un membro');
   var lCmd := BuildCommandArray('ZREM', aKey, aMembers);
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger; 
   finally 
     lCmd.Free; 
   end;
@@ -1398,36 +1466,41 @@ end;
 
 function TvmRedisClient.ZScore(const aKey, aMember: string): Double;
 begin
+  // 0.0 se il membro non esiste
+  TryZScore(aKey, aMember, Result);
+end;
+
+function TvmRedisClient.TryZScore(const aKey, aMember: string; out aScore: Double): Boolean;
+begin
   ValidateKey(aKey);
-  var lResp := ExecuteAndParse(['ZSCORE', aKey, aMember]);
-  if lResp.IsNull then 
-    Result := 0.0 
-  else 
-    Result := RedisToFloat(lResp.AsString);
+  var lResp := ExecuteTyped(['ZSCORE', aKey, aMember]);
+
+  Result := not lResp.IsNull;
+  aScore := RedisToFloat(lResp);
 end;
 
 function TvmRedisClient.ZIncrBy(const aKey: string; aIncrement: Double; const aMember: string): Double;
 begin 
   ValidateKey(aKey); 
-  Result := RedisToFloat(ExecuteAndParse(['ZINCRBY', aKey, FloatToRedis(aIncrement), aMember]).AsString); 
+  Result := RedisToFloat(ExecuteTyped(['ZINCRBY', aKey, FloatToRedis(aIncrement), aMember])); 
 end;
 
 function TvmRedisClient.ZCard(const aKey: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['ZCARD', aKey]).AsInteger; 
+  Result := ExecuteTyped(['ZCARD', aKey]).AsInteger; 
 end;
 
 function TvmRedisClient.ZCount(const aKey, aMin, aMax: string): Integer;
 begin 
   ValidateKey(aKey); 
-  Result := ExecuteAndParse(['ZCOUNT', aKey, aMin, aMax]).AsInteger; 
+  Result := ExecuteTyped(['ZCOUNT', aKey, aMin, aMax]).AsInteger; 
 end;
 
 function TvmRedisClient.ZRank(const aKey, aMember: string): Integer;
 begin
   ValidateKey(aKey);
-  var lResp := ExecuteAndParse(['ZRANK', aKey, aMember]);
+  var lResp := ExecuteTyped(['ZRANK', aKey, aMember]);
   if lResp.IsNull then 
     Result := -1 
   else 
@@ -1437,7 +1510,7 @@ end;
 function TvmRedisClient.ZRevRank(const aKey, aMember: string): Integer;
 begin
   ValidateKey(aKey);
-  var lResp := ExecuteAndParse(['ZREVRANK', aKey, aMember]);
+  var lResp := ExecuteTyped(['ZREVRANK', aKey, aMember]);
   if lResp.IsNull then 
     Result := -1 
   else 
@@ -1452,7 +1525,7 @@ begin
     lCmd.Add('ZRANGE'); lCmd.Add(aKey); lCmd.Add(IntToStr(aStart)); lCmd.Add(IntToStr(aStop));
     if aWithScores then 
       lCmd.Add('WITHSCORES');
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1468,7 +1541,7 @@ begin
     lCmd.Add(IntToStr(aStop));
     if aWithScores then 
       lCmd.Add('WITHSCORES');
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1491,7 +1564,7 @@ begin
       lCmd.Add(IntToStr(aOffset)); 
       lCmd.Add(IntToStr(aCount)); 
     end;
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1514,7 +1587,7 @@ begin
       lCmd.Add(IntToStr(aOffset)); 
       lCmd.Add(IntToStr(aCount)); 
     end;
-    Result := ResponseToStringArray(ExecuteAndParse(lCmd.ToArray));
+    Result := ResponseToStringArray(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1523,13 +1596,13 @@ end;
 function TvmRedisClient.ZPopMin(const aKey: string; aCount: Integer): TArray<string>;
 begin 
   ValidateKey(aKey);
-  Result := ResponseToStringArray(ExecuteAndParse(['ZPOPMIN', aKey, IntToStr(aCount)])); 
+  Result := ResponseToStringArray(ExecuteTyped(['ZPOPMIN', aKey, IntToStr(aCount)])); 
 end;
 
 function TvmRedisClient.ZPopMax(const aKey: string; aCount: Integer): TArray<string>;
 begin 
   ValidateKey(aKey); 
-  Result := ResponseToStringArray(ExecuteAndParse(['ZPOPMAX', aKey, IntToStr(aCount)])); 
+  Result := ResponseToStringArray(ExecuteTyped(['ZPOPMAX', aKey, IntToStr(aCount)])); 
 end;
 
 function TvmRedisClient.ZRandMember(const aKey: string; aCount: Integer): TArray<string>;
@@ -1537,7 +1610,7 @@ begin
   ValidateKey(aKey);
   if aCount = 1 then
   begin
-    var lResp := ExecuteAndParse(['ZRANDMEMBER', aKey]);
+    var lResp := ExecuteTyped(['ZRANDMEMBER', aKey]);
     if lResp.IsNull then 
       SetLength(Result, 0)
     else 
@@ -1547,7 +1620,7 @@ begin
     end;
   end
   else
-    Result := ResponseToStringArray(ExecuteAndParse(['ZRANDMEMBER', aKey, IntToStr(aCount)]));
+    Result := ResponseToStringArray(ExecuteTyped(['ZRANDMEMBER', aKey, IntToStr(aCount)]));
 end;
 
 function TvmRedisClient.ZScan(const aKey: string; aCursor: Int64; const aPattern: string; aCount: Integer): TvmRedisScanResult;
@@ -1568,7 +1641,7 @@ begin
       lCmd.Add('COUNT');
       lCmd.Add(IntToStr(aCount)); 
     end;
-    Result := ParseScanResponse(ExecuteAndParse(lCmd.ToArray));
+    Result := ParseScanResponse(ExecuteTyped(lCmd.ToArray));
   finally 
     lCmd.Free; 
   end;
@@ -1583,7 +1656,7 @@ begin
   ValidateKey(aKey); 
   var lCmd := BuildCommandArray('PFADD', aKey, aElements); 
   try 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger = 1; 
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger = 1; 
   finally 
     lCmd.Free; 
   end; 
@@ -1597,7 +1670,7 @@ begin
     lCmd.Add('PFCOUNT');
     for var K in aKeys do 
       lCmd.Add(K); 
-    Result := ExecuteAndParse(lCmd.ToArray).AsInteger;
+    Result := ExecuteTyped(lCmd.ToArray).AsInteger;
   finally 
     lCmd.Free; 
   end;
@@ -1612,7 +1685,7 @@ begin
     lCmd.Add(aDstKey); 
     for var K in aSrcKeys do 
       lCmd.Add(K); 
-    Result := ExecuteAndParse(lCmd.ToArray).AsString = 'OK';
+    Result := ExecuteTyped(lCmd.ToArray).AsString = 'OK';
   finally 
     lCmd.Free; 
   end;
@@ -1639,7 +1712,9 @@ end;
 
 procedure TvmRedisClient.Unwatch;
 begin
-  if ExecuteAndParse(['UNWATCH']).AsString <> 'OK' then
+  // Dentro MULTI viene accodato come gli altri comandi
+  var lResp := ExecuteTyped(['UNWATCH']);
+  if (not lResp.IsNull) and (lResp.AsString <> 'OK') then
     raise EvmRedisCommandException.Create('UNWATCH fallito');
 end;
 
@@ -1758,7 +1833,7 @@ end;
 
 function TvmRedisClient.ScriptLoad(const aScript: string): string;
 begin 
-  Result := ExecuteAndParse(['SCRIPT', 'LOAD', aScript]).AsString; 
+  Result := ExecuteTyped(['SCRIPT', 'LOAD', aScript]).AsString; 
 end;
 
 // ===========================================================================
@@ -1767,42 +1842,42 @@ end;
 
 function TvmRedisClient.DbSize: Int64;
 begin 
-  Result := ExecuteAndParse(['DBSIZE']).AsInteger; 
+  Result := ExecuteTyped(['DBSIZE']).AsInteger; 
 end;
 
 function TvmRedisClient.FlushDb(aAsync: Boolean): Boolean;
 begin
   if aAsync then 
-    Result := ExecuteAndParse(['FLUSHDB', 'ASYNC']).AsString = 'OK'
+    Result := ExecuteTyped(['FLUSHDB', 'ASYNC']).AsString = 'OK'
   else
-    Result := ExecuteAndParse(['FLUSHDB']).AsString = 'OK';
+    Result := ExecuteTyped(['FLUSHDB']).AsString = 'OK';
 end;
 
 function TvmRedisClient.Info(const aSection: string): string;
 begin
   if aSection = '' then 
-    Result := ExecuteAndParse(['INFO']).AsString
+    Result := ExecuteTyped(['INFO']).AsString
   else
-    Result := ExecuteAndParse(['INFO', aSection]).AsString;
+    Result := ExecuteTyped(['INFO', aSection]).AsString;
 end;
 
 function TvmRedisClient.Select(aDb: Integer): Boolean;
 begin
   if aDb < 0 then 
     raise EvmRedisValidationException.Create('Database non può essere negativo');
-  Result := ExecuteAndParse(['SELECT', IntToStr(aDb)]).AsString = 'OK';
+  Result := ExecuteTyped(['SELECT', IntToStr(aDb)]).AsString = 'OK';
 end;
 
 function TvmRedisClient.ClientSetName(const aName: string): Boolean;
 begin
   if aName.Trim = '' then 
     raise EvmRedisValidationException.Create('Il nome client non può essere vuoto');
-  Result := ExecuteAndParse(['CLIENT', 'SETNAME', aName]).AsString = 'OK';
+  Result := ExecuteTyped(['CLIENT', 'SETNAME', aName]).AsString = 'OK';
 end;
 
 function TvmRedisClient.ClientGetName: string;
 begin
-  var lResp := ExecuteAndParse(['CLIENT', 'GETNAME']);
+  var lResp := ExecuteTyped(['CLIENT', 'GETNAME']);
   if lResp.IsNull then 
     Result := '' 
   else 
@@ -1811,12 +1886,12 @@ end;
 
 function TvmRedisClient.ConfigGet(const aParameter: string): TArray<string>;
 begin 
-  Result := ResponseToStringArray(ExecuteAndParse(['CONFIG', 'GET', aParameter])); 
+  Result := ResponseToStringArray(ExecuteTyped(['CONFIG', 'GET', aParameter])); 
 end;
 
 function TvmRedisClient.ConfigSet(const aName, aValue: string): Boolean;
 begin 
-  Result := ExecuteAndParse(['CONFIG', 'SET', aName, aValue]).AsString = 'OK'; 
+  Result := ExecuteTyped(['CONFIG', 'SET', aName, aValue]).AsString = 'OK'; 
 end;
 
 // ===========================================================================
@@ -1837,7 +1912,7 @@ function TvmRedisClient.Publish(const aChannel, aMessage: string): Integer;
 begin
   if aChannel.Trim = '' then 
     raise EvmRedisValidationException.Create('Il canale non può essere vuoto');
-  Result := ExecuteAndParse(['PUBLISH', aChannel, aMessage]).AsInteger;
+  Result := ExecuteTyped(['PUBLISH', aChannel, aMessage]).AsInteger;
 end;
 
 // ===========================================================================

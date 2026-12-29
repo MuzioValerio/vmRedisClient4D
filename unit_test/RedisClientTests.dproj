@@ -144,6 +144,7 @@
         </DelphiCompile>
         <DCCReference Include="vmRedis.Tests.Config.pas"/>
         <DCCReference Include="vmRedis.Client.Tests.pas"/>
+        <DCCReference Include="vmRedis.Protocol.Tests.pas"/>
         <DCCReference Include="vmRedis.Pool.Tests.pas"/>
         <DCCReference Include="vmRedis.PubSub.Tests.pas"/>
         <DCCReference Include="..\sources\vmRedis.Client.Intf.pas"/>
