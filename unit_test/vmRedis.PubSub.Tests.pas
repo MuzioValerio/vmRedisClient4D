@@ -33,6 +33,8 @@
    Test_Publisher_PubSubNumSub_DuplicateChannels (punto 10)
  - Updated:   29/12/2026 - transport e server da vmRedis.Tests.Config (punti 24, 27);
    test di ascolto oltre ReadTimeout (punto 5) e di Disconnect durante l'ascolto
+ - Updated:   29/12/2026 - la suite compila anche in Win64; un'asserzione fallita con il
+   listener attivo non blocca più la suite
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub.Tests;
@@ -270,7 +272,7 @@ begin
   // Verifica messaggio ricevuto
   FMessageLock.Enter;
   try
-    Assert.AreEqual(1, FReceivedMessages.Count, 'Dovrebbe aver ricevuto 1 messaggio');
+    Assert.AreEqual<Integer>(1, FReceivedMessages.Count, 'Dovrebbe aver ricevuto 1 messaggio');
     Assert.AreEqual('test:pubsub', FReceivedMessages[0].Channel);
     Assert.AreEqual('Hello Subscriber!', FReceivedMessages[0].Payload);
   finally
@@ -361,7 +363,7 @@ begin
   try
     lNumSub := FPublisher.PubSubNumSub(['test:numsub:dup', 'test:numsub:dup']);
     try
-      Assert.AreEqual(1, lNumSub.Count, 'Un canale duplicato dovrebbe produrre una sola voce');
+      Assert.AreEqual<Integer>(1, lNumSub.Count, 'Un canale duplicato dovrebbe produrre una sola voce');
       Assert.IsTrue(lNumSub.ContainsKey('test:numsub:dup'), 'Dovrebbe contenere il canale');
       Assert.AreEqual(0, lNumSub['test:numsub:dup'], 'Nessun subscriber sul canale');
     finally
@@ -484,7 +486,7 @@ begin
 
   FMessageLock.Enter;
   try
-    Assert.AreEqual(3, FReceivedMessages.Count,
+    Assert.AreEqual<Integer>(3, FReceivedMessages.Count,
       'Tutti e 3 i messaggi dovrebbero essere ricevuti');
   finally
     FMessageLock.Leave;
@@ -555,7 +557,7 @@ begin
 
   FMessageLock.Enter;
   try
-    Assert.AreEqual(2, FReceivedMessages.Count,
+    Assert.AreEqual<Integer>(2, FReceivedMessages.Count,
       'PSUBSCRIBE dovrebbe ricevere messaggi da tutti i canali che matchano il pattern');
     Assert.AreEqual(rmtPMessage, FReceivedMessages[0].MessageType,
       'Tipo di messaggio dovrebbe essere rmtPMessage');
@@ -633,7 +635,7 @@ begin
 
   FMessageLock.Enter;
   try
-    Assert.AreEqual(1, FReceivedMessages.Count);
+    Assert.AreEqual<Integer>(1, FReceivedMessages.Count);
     Assert.AreEqual(lMessagePayload, FReceivedMessages[0].Payload);
     Assert.AreEqual(rmtMessage, FReceivedMessages[0].MessageType);
   finally
@@ -675,7 +677,7 @@ begin
 
   FMessageLock.Enter;
   try
-    Assert.AreEqual(MESSAGE_COUNT, FReceivedMessages.Count,
+    Assert.AreEqual<Integer>(MESSAGE_COUNT, FReceivedMessages.Count,
       Format('Dovrebbe ricevere %d messaggi', [MESSAGE_COUNT]));
   finally
     FMessageLock.Leave;
@@ -710,7 +712,7 @@ begin
 
   FMessageLock.Enter;
   try
-    Assert.AreEqual(3, FReceivedMessages.Count);
+    Assert.AreEqual<Integer>(3, FReceivedMessages.Count);
 
     for var lMsg in FReceivedMessages do
     begin
@@ -784,14 +786,14 @@ begin
 
     FMessageLock.Enter;
     try
-      Assert.AreEqual(1, FReceivedMessages.Count);
+      Assert.AreEqual<Integer>(1, FReceivedMessages.Count);
     finally
       FMessageLock.Leave;
     end;
 
     lLock2.Enter;
     try
-      Assert.AreEqual(1, lMessages2.Count);
+      Assert.AreEqual<Integer>(1, lMessages2.Count);
     finally
       lLock2.Leave;
     end;
@@ -831,6 +833,9 @@ begin
 
     Assert.IsFalse(FSubscriber.IsListening, 'Listener dovrebbe essere fermato');
   finally
+    // Se un'asserzione fallisce il listener è ancora attivo, e Free lo
+    // aspetterebbe per sempre
+    FSubscriber.StopListening;
     lListenerThread.Free;
   end;
 
@@ -856,7 +861,7 @@ begin
 
     FMessageLock.Enter;
     try
-      Assert.AreEqual(1, FReceivedMessages.Count,                        'Dovrebbe ricevere messaggio in background');
+      Assert.AreEqual<Integer>(1, FReceivedMessages.Count,                        'Dovrebbe ricevere messaggio in background');
       Assert.AreEqual('Background message', FReceivedMessages[0].Payload);
     finally
       FMessageLock.Leave;
@@ -865,6 +870,9 @@ begin
     FSubscriber.StopListening;
     lListenerThread.WaitFor;
   finally
+    // Se un'asserzione fallisce il listener è ancora attivo, e Free lo
+    // aspetterebbe per sempre
+    FSubscriber.StopListening;
     lListenerThread.Free;
   end;
 

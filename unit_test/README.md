@@ -22,7 +22,7 @@ Complete DUnitX test suite for **vmRedisClient**, a native Redis client written 
 | `TvmRedisProtocolTests` | 11 | ✅ All passed |
 | **Total** | **233** | ✅ **0 failed / 0 errors** |
 
-> Last run: 2026-12-29, Win32, with the `synapse`, `rtl`, `indy` and `grijjy` transports
+> Last run: 2026-12-29, with the `synapse`, `rtl` and `indy` transports (Win32 and Win64) and `grijjy` (Win32)
 
 ---
 

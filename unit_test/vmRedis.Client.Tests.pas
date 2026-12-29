@@ -775,7 +775,7 @@ begin
   // KEY3 non esiste - MGET restituisce stringa vuota per le chiavi null
 
   lValues := FClient.MGet([KEY1, KEY2, KEY3]);
-  Assert.AreEqual(3, Length(lValues),     'MGET dovrebbe restituire 3 elementi');
+  Assert.AreEqual<Integer>(3, Length(lValues),     'MGET dovrebbe restituire 3 elementi');
   Assert.AreEqual('value1', lValues[0],  'Primo valore dovrebbe corrispondere');
   Assert.AreEqual('value2', lValues[1],  'Secondo valore dovrebbe corrispondere');
   Assert.AreEqual('', lValues[2],        'Terzo valore dovrebbe essere vuoto (chiave inesistente)');
@@ -1056,7 +1056,7 @@ begin
     until (lCursor = 0);
 
     // Il pattern limita la ricerca alle chiavi del test: altre chiavi nel db0 non contano
-    Assert.AreEqual(3, lAll.Count, 'SCAN con pattern e senza count dovrebbe trovare esattamente 3 chiavi');
+    Assert.AreEqual<Integer>(3, lAll.Count, 'SCAN con pattern e senza count dovrebbe trovare esattamente 3 chiavi');
   finally
     lAll.Free;
   end;
@@ -1275,7 +1275,7 @@ begin
   FClient.RPush(TEST_KEY, ['third']);
 
   lRange := FClient.LRange(TEST_KEY, 0, -1);
-  Assert.AreEqual(3, Length(lRange),       'Lista dovrebbe avere 3 elementi');
+  Assert.AreEqual<Integer>(3, Length(lRange),       'Lista dovrebbe avere 3 elementi');
   Assert.AreEqual('first',  lRange[0],     'Primo elemento dovrebbe essere "first"');
   Assert.AreEqual('third',  lRange[2],     'Ultimo elemento dovrebbe essere "third"');
 
@@ -1361,12 +1361,12 @@ begin
   FClient.RPush(TEST_KEY, ['a', 'b', 'c', 'd', 'e']);
 
   lRange := FClient.LRange(TEST_KEY, 0, 2);
-  Assert.AreEqual(3, Length(lRange), 'LRANGE(0,2) dovrebbe restituire 3 elementi');
+  Assert.AreEqual<Integer>(3, Length(lRange), 'LRANGE(0,2) dovrebbe restituire 3 elementi');
   Assert.AreEqual('a', lRange[0]);
   Assert.AreEqual('c', lRange[2]);
 
   lRange := FClient.LRange(TEST_KEY, -2, -1);
-  Assert.AreEqual(2, Length(lRange), 'LRANGE(-2,-1) dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange), 'LRANGE(-2,-1) dovrebbe restituire 2 elementi');
   Assert.AreEqual('d', lRange[0]);
   Assert.AreEqual('e', lRange[1]);
 
@@ -1526,7 +1526,7 @@ var
 begin
   FClient.SAdd(TEST_KEY, ['x', 'y', 'z']);
   lMembers := FClient.SMembers(TEST_KEY);
-  Assert.AreEqual(3, Length(lMembers), 'SMEMBERS dovrebbe restituire 3 membri');
+  Assert.AreEqual<Integer>(3, Length(lMembers), 'SMEMBERS dovrebbe restituire 3 membri');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -1552,7 +1552,7 @@ begin
   FClient.SAdd(TEST_KEY, ['a', 'b', 'c']);
 
   lResults := FClient.SMIsMember(TEST_KEY, ['a', 'x', 'c', 'y']);
-  Assert.AreEqual(4, Length(lResults), 'SMISMEMBER dovrebbe restituire 4 risultati');
+  Assert.AreEqual<Integer>(4, Length(lResults), 'SMISMEMBER dovrebbe restituire 4 risultati');
   Assert.IsTrue(lResults[0],   '"a" dovrebbe essere membro');
   Assert.IsFalse(lResults[1],  '"x" non dovrebbe essere membro');
   Assert.IsTrue(lResults[2],   '"c" dovrebbe essere membro');
@@ -1581,7 +1581,7 @@ begin
   FClient.SAdd(TEST_KEY, ['a', 'b', 'c', 'd', 'e']);
 
   lPopped := FClient.SPop(TEST_KEY, 2);
-  Assert.AreEqual(2, Length(lPopped), 'SPOP dovrebbe estrarre 2 membri');
+  Assert.AreEqual<Integer>(2, Length(lPopped), 'SPOP dovrebbe estrarre 2 membri');
   Assert.AreEqual(3, FClient.SCard(TEST_KEY), 'Set dovrebbe avere 3 membri rimasti');
 
   FClient.Del([TEST_KEY]);
@@ -1596,7 +1596,7 @@ begin
   FClient.SAdd(TEST_KEY, ['a', 'b', 'c', 'd', 'e']);
 
   lMembers := FClient.SRandMember(TEST_KEY, 3);
-  Assert.AreEqual(3, Length(lMembers), 'SRANDMEMBER dovrebbe restituire 3 membri');
+  Assert.AreEqual<Integer>(3, Length(lMembers), 'SRANDMEMBER dovrebbe restituire 3 membri');
   // La dimensione del set non cambia
   Assert.AreEqual(5, FClient.SCard(TEST_KEY), 'SRANDMEMBER non dovrebbe modificare il set');
 
@@ -1631,7 +1631,7 @@ begin
   FClient.SAdd(KEY2, ['c', 'd', 'e']);
 
   lResult := FClient.SUnion([KEY1, KEY2]);
-  Assert.AreEqual(5, Length(lResult), 'SUNION dovrebbe restituire 5 elementi distinti');
+  Assert.AreEqual<Integer>(5, Length(lResult), 'SUNION dovrebbe restituire 5 elementi distinti');
 
   FClient.Del([KEY1, KEY2]);
 end;
@@ -1663,7 +1663,7 @@ begin
   FClient.SAdd(KEY2, ['b', 'c', 'd']);
 
   lResult := FClient.SInter([KEY1, KEY2]);
-  Assert.AreEqual(2, Length(lResult), 'SINTER dovrebbe restituire 2 elementi in comune');
+  Assert.AreEqual<Integer>(2, Length(lResult), 'SINTER dovrebbe restituire 2 elementi in comune');
 
   FClient.Del([KEY1, KEY2]);
 end;
@@ -1694,7 +1694,7 @@ begin
   FClient.SAdd(KEY2, ['c', 'd']);
 
   lResult := FClient.SDiff([KEY1, KEY2]);
-  Assert.AreEqual(2, Length(lResult), 'SDIFF dovrebbe restituire 2 elementi (a,b)');
+  Assert.AreEqual<Integer>(2, Length(lResult), 'SDIFF dovrebbe restituire 2 elementi (a,b)');
 
   FClient.Del([KEY1, KEY2]);
 end;
@@ -1781,7 +1781,7 @@ begin
   FClient.HSet(TEST_KEY, 'field2', 'value2');
 
   lFields := FClient.HGetAll(TEST_KEY);
-  Assert.AreEqual(4, Length(lFields), 'HGETALL dovrebbe restituire 4 elementi (coppie field-value)');
+  Assert.AreEqual<Integer>(4, Length(lFields), 'HGETALL dovrebbe restituire 4 elementi (coppie field-value)');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -1796,7 +1796,7 @@ begin
   FClient.HSet(TEST_KEY, 'email', 'alice@example.com');
 
   lValues := FClient.HMGet(TEST_KEY, ['name', 'email', 'missing']);
-  Assert.AreEqual(3, Length(lValues),          'HMGET dovrebbe restituire 3 valori');
+  Assert.AreEqual<Integer>(3, Length(lValues),          'HMGET dovrebbe restituire 3 valori');
   Assert.AreEqual('Alice', lValues[0],          'Primo valore dovrebbe corrispondere');
   Assert.AreEqual('alice@example.com', lValues[1], 'Secondo valore dovrebbe corrispondere');
   Assert.AreEqual('', lValues[2],               'Campo inesistente dovrebbe restituire stringa vuota');
@@ -1859,7 +1859,7 @@ begin
   FClient.HSet(TEST_KEY, 'key3', 'v3');
 
   lKeys := FClient.HKeys(TEST_KEY);
-  Assert.AreEqual(3, Length(lKeys), 'HKEYS dovrebbe restituire 3 chiavi');
+  Assert.AreEqual<Integer>(3, Length(lKeys), 'HKEYS dovrebbe restituire 3 chiavi');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -1874,7 +1874,7 @@ begin
   FClient.HSet(TEST_KEY, 'k2', 'value2');
 
   lValues := FClient.HVals(TEST_KEY);
-  Assert.AreEqual(2, Length(lValues), 'HVALS dovrebbe restituire 2 valori');
+  Assert.AreEqual<Integer>(2, Length(lValues), 'HVALS dovrebbe restituire 2 valori');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -1935,7 +1935,7 @@ begin
   FClient.HSet(TEST_KEY, 'f4', 'v4');
 
   lFields := FClient.HRandField(TEST_KEY, 2);
-  Assert.AreEqual(2, Length(lFields), 'HRANDFIELD dovrebbe restituire 2 campi casuali');
+  Assert.AreEqual<Integer>(2, Length(lFields), 'HRANDFIELD dovrebbe restituire 2 campi casuali');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -2185,12 +2185,12 @@ begin
 
   // Range senza score
   lRange := FClient.ZRange(TEST_KEY, 0, 1, False);
-  Assert.AreEqual(2, Length(lRange), 'ZRANGE dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange), 'ZRANGE dovrebbe restituire 2 elementi');
   Assert.AreEqual('one', lRange[0]);
 
   // Range con score -> [member, score, member, score]
   lRange := FClient.ZRange(TEST_KEY, 0, 1, True);
-  Assert.AreEqual(4, Length(lRange), 'ZRANGE con score dovrebbe restituire 4 elementi');
+  Assert.AreEqual<Integer>(4, Length(lRange), 'ZRANGE con score dovrebbe restituire 4 elementi');
   Assert.AreEqual('one', lRange[0]);
 
   FClient.Del([TEST_KEY]);
@@ -2207,7 +2207,7 @@ begin
   FClient.ZAdd(TEST_KEY, 3.0, 'three');
 
   lRange := FClient.ZRevRange(TEST_KEY, 0, 1, False);
-  Assert.AreEqual(2, Length(lRange),   'ZREVRANGE dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange),   'ZREVRANGE dovrebbe restituire 2 elementi');
   Assert.AreEqual('three', lRange[0],  'Primo elemento ZREVRANGE dovrebbe essere "three"');
 
   FClient.Del([TEST_KEY]);
@@ -2225,10 +2225,10 @@ begin
   FClient.ZAdd(TEST_KEY, 4.0, 'm4');
 
   lRange := FClient.ZRangeByScore(TEST_KEY, '2', '3');
-  Assert.AreEqual(2, Length(lRange), 'ZRANGEBYSCORE(2,3) dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange), 'ZRANGEBYSCORE(2,3) dovrebbe restituire 2 elementi');
 
   lRange := FClient.ZRangeByScore(TEST_KEY, '-inf', '+inf', False, 0, 2);
-  Assert.AreEqual(2, Length(lRange), 'ZRANGEBYSCORE con LIMIT dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange), 'ZRANGEBYSCORE con LIMIT dovrebbe restituire 2 elementi');
 
   FClient.Del([TEST_KEY]);
 end;
@@ -2244,7 +2244,7 @@ begin
   FClient.ZAdd(TEST_KEY, 3.0, 'm3');
 
   lRange := FClient.ZRevRangeByScore(TEST_KEY, '3', '2');
-  Assert.AreEqual(2, Length(lRange),  'ZREVRANGEBYSCORE(3,2) dovrebbe restituire 2 elementi');
+  Assert.AreEqual<Integer>(2, Length(lRange),  'ZREVRANGEBYSCORE(3,2) dovrebbe restituire 2 elementi');
   Assert.AreEqual('m3', lRange[0],    'Primo elemento dovrebbe avere score maggiore');
 
   FClient.Del([TEST_KEY]);
@@ -2262,7 +2262,7 @@ begin
 
   // ZPOPMIN restituisce [member, score]
   lPopped := FClient.ZPopMin(TEST_KEY, 1);
-  Assert.AreEqual(2, Length(lPopped),   'ZPOPMIN dovrebbe restituire 2 elementi (member + score)');
+  Assert.AreEqual<Integer>(2, Length(lPopped),   'ZPOPMIN dovrebbe restituire 2 elementi (member + score)');
   Assert.AreEqual('min', lPopped[0],    'ZPOPMIN dovrebbe estrarre il membro con score minore');
   Assert.AreEqual(2, FClient.ZCard(TEST_KEY), 'Sorted set dovrebbe avere 2 membri rimasti');
 
@@ -2279,7 +2279,7 @@ begin
   FClient.ZAdd(TEST_KEY, 10.0, 'max');
 
   lPopped := FClient.ZPopMax(TEST_KEY, 1);
-  Assert.AreEqual(2, Length(lPopped),   'ZPOPMAX dovrebbe restituire 2 elementi (member + score)');
+  Assert.AreEqual<Integer>(2, Length(lPopped),   'ZPOPMAX dovrebbe restituire 2 elementi (member + score)');
   Assert.AreEqual('max', lPopped[0],    'ZPOPMAX dovrebbe estrarre il membro con score maggiore');
 
   FClient.Del([TEST_KEY]);
@@ -2296,7 +2296,7 @@ begin
   FClient.ZAdd(TEST_KEY, 3.0, 'm3');
 
   lMembers := FClient.ZRandMember(TEST_KEY, 2);
-  Assert.AreEqual(2, Length(lMembers),        'ZRANDMEMBER dovrebbe restituire 2 membri');
+  Assert.AreEqual<Integer>(2, Length(lMembers),        'ZRANDMEMBER dovrebbe restituire 2 membri');
   Assert.AreEqual(3, FClient.ZCard(TEST_KEY),  'ZRANDMEMBER non dovrebbe modificare il sorted set');
 
   FClient.Del([TEST_KEY]);
@@ -2541,7 +2541,7 @@ begin
   FClient.PipelineCommand(['GET', KEY2]);
 
   lResponses := FClient.ExecPipeline;
-  Assert.AreEqual(4, Length(lResponses), 'Pipeline dovrebbe restituire 4 risposte');
+  Assert.AreEqual<Integer>(4, Length(lResponses), 'Pipeline dovrebbe restituire 4 risposte');
 
   // Le prime 2 sono SET (OK), le ultime 2 sono GET
   Assert.IsFalse(lResponses[2].IsNull,                          'GET KEY1 non dovrebbe essere NULL');
@@ -2567,7 +2567,7 @@ begin
   FClient.PipelineCommand(['HGET', HASH_KEY, 'field']);
 
   lResponses := FClient.ExecPipeline;
-  Assert.AreEqual(5, Length(lResponses), 'Pipeline dovrebbe restituire 5 risposte');
+  Assert.AreEqual<Integer>(5, Length(lResponses), 'Pipeline dovrebbe restituire 5 risposte');
   Assert.AreEqual(Int64(2), lResponses[3].AsInteger, 'LLEN dovrebbe restituire 2');
   Assert.AreEqual('value', lResponses[4].AsString,   'HGET dovrebbe restituire "value"');
 
@@ -2604,7 +2604,7 @@ begin
   // Carica lo script
   lSha := FClient.ScriptLoad(LUA_SCRIPT);
   Assert.IsFalse(lSha.IsEmpty, 'SCRIPT LOAD dovrebbe restituire un SHA non vuoto');
-  Assert.AreEqual(40, Length(lSha), 'SHA dovrebbe essere 40 caratteri');
+  Assert.AreEqual<Integer>(40, Length(lSha), 'SHA dovrebbe essere 40 caratteri');
 
   // Esegui per SHA
   lResult := FClient.EvalSha(lSha, [TEST_KEY], ['evalsha_value']);

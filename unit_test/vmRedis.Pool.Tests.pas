@@ -799,7 +799,7 @@ begin
 
     TTask.WaitForAll(lTasks);
 
-    Assert.AreEqual(0, Length(lErrors),
+    Assert.AreEqual<Integer>(0, Length(lErrors),
       'Non dovrebbero esserci errori: ' + string.Join(', ', lErrors));
 
     var lStats := lPool.GetStats;
@@ -987,7 +987,7 @@ begin
 
     TTask.WaitForAll(lTasks);
 
-    Assert.AreEqual(0, Length(lErrors),
+    Assert.AreEqual<Integer>(0, Length(lErrors),
       Format('Non dovrebbero esserci errori: %s', [string.Join(', ', lErrors)]));
 
     var lStats := FPool.GetStats;
