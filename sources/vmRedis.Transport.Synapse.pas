@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: vmRedisClient
  Unit Name: vmRedis.Transport.Synapse
  Copyright (C) 2025-2026 Muzio Valerio
@@ -27,6 +27,11 @@
                       autoregistrazione nel Registry con ID = 'synapse'
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - deriva da TvmRedisBufferedTransport (#20): dopo un
+   timeout la connessione viene chiusa (#4), le righe RESP sono decodificate
+   in UTF-8 e una password errata non viene ritentata. TLS: negozia 1.2 o 1.3,
+   invia SNI e verifica il nome host; con ValidateSSLCertificate = True
+   richiede CACertificatePath (#9)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Transport.Synapse;
@@ -35,448 +40,157 @@ interface
 
 uses
   System.SysUtils, System.Classes,
-  synsock, blcksock, ssl_openssl3, synautil,
+  synsock, blcksock, ssl_openssl3,
   vmRedis.Types,
-  vmRedis.Protocol,
   vmRedis.Transport.Intf,
+  vmRedis.Transport.Base,
   vmRedis.Transport.Registry,
   vmRedis.Connection.Config;
 
+const
+  SYNAPSE_PROVIDER = 'synapse';
+
 type
-  TvmRedisSynapseTransport = class(TInterfacedObject, IvmRedisTransport)
+  TvmRedisSynapseTransport = class(TvmRedisBufferedTransport)
   strict private
     FSocket: TTCPBlockSocket;
-    FConfig: TvmRedisConnectionConfig;
-    FConnected: Boolean;
-    FLogger: IvmRedisLogger;
 
-    // Pipeline buffer
-    FPipelineBuffer: TMemoryStream;
-    FPipelineCount: Integer;
-    FPipelining: Boolean;
-
-    procedure SetupSSL;
-    procedure InternalConnect;
-    procedure AuthenticateWithRetry;
-    procedure SetClientName;
-    procedure Log(const aMessage: string; aIsError: Boolean = False);
-    function  ReadRawLine: string;
-  private  
-    constructor Create(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger = nil); reintroduce;
+    procedure StartTLS;
+  protected
+    function  TransportName: string; override;
+    procedure DoConnect; override;
+    procedure DoDisconnect; override;
+    procedure DoSend(const aData: TBytes); override;
+    function  DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer; override;
   public
-    destructor  Destroy; override;
+    constructor Create(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger);
+    destructor Destroy; override;
 
-    class function New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger = nil): IvmRedisTransport;
-
-    { IvmRedisTransport }
-    procedure Connect;
-    procedure Disconnect;
-    function  IsConnected: Boolean;
-    procedure Send(const aData: TBytes);
-    procedure SendCommand(const aParts: array of string);
-    procedure PipelineCommand(const aParts: array of string);
-    function  FlushPipeline: TBytes;
-    function  IsPipelining: Boolean;
-
-    { IvmRedisDataReader }
-    function ReadLine: string;
-    function ReadBytes(aCount: Integer): TBytes;
+    class function New(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger = nil): IvmRedisTransport;
   end;
 
 implementation
 
 { TvmRedisSynapseTransport }
 
-class function TvmRedisSynapseTransport.New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger): IvmRedisTransport;
+class function TvmRedisSynapseTransport.New(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport;
 begin
   Result := TvmRedisSynapseTransport.Create(aConfig, aLogger);
 end;
 
-constructor TvmRedisSynapseTransport.Create(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger);
+constructor TvmRedisSynapseTransport.Create(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger);
 begin
-  inherited Create;
-  aConfig.Validate;
+  // ssl_openssl3 non carica le CA di sistema: senza un file di CA la verifica
+  // fallirebbe sempre, con un errore di handshake che non dice il motivo
+  if aConfig.UseSSL and aConfig.ValidateSSLCertificate and (aConfig.CACertificatePath.Trim = '') then
+    raise EvmRedisConfigException.Create(
+      'Il transport "synapse" richiede CACertificatePath (file PEM delle CA) ' +
+      'quando ValidateSSLCertificate = True');
 
-  FConfig := aConfig;
-  FLogger := aLogger;
-  FSocket := TTCPBlockSocket.Create;
-  FConnected := False;
-
-  FPipelining := False;
-  FPipelineCount := 0;
-  FPipelineBuffer := TMemoryStream.Create;
-
-  FSocket.ConnectionTimeout := aConfig.ConnectionTimeout;
-  FSocket.SetTimeout(aConfig.ReadTimeout);
-
-  Log('Transport Synapse creato per ' + aConfig.Host + ':' + IntToStr(aConfig.Port));
+  inherited Create(aConfig, aLogger);
 end;
 
 destructor TvmRedisSynapseTransport.Destroy;
 begin
-  Disconnect;
-  FSocket.Free;
-  FPipelineBuffer.Free;
+  // inherited chiama Disconnect, che usa ancora il socket
   inherited;
+  FSocket.Free;
 end;
 
-procedure TvmRedisSynapseTransport.Log(const aMessage: string; aIsError: Boolean);
+function TvmRedisSynapseTransport.TransportName: string;
 begin
-  if not Assigned(FLogger) then 
-    Exit;
-  if aIsError then
-    FLogger.LogError(aMessage)
-  else
-    FLogger.LogInfo(aMessage);
+  Result := SYNAPSE_PROVIDER;
 end;
 
-procedure TvmRedisSynapseTransport.SetupSSL;
+procedure TvmRedisSynapseTransport.StartTLS;
 begin
-  try
-    FSocket.SSL.SSLType := LT_TLSv1_2;
-    FSocket.SSL.VerifyCert := FConfig.ValidateSSLCertificate;
+  // LT_all: OpenSSL 3 negozia la versione migliore (TLS 1.2 o 1.3)
+  FSocket.SSL.SSLType := LT_all;
 
-    if FConfig.ClientCertificatePath.Trim <> '' then
-    begin
-      FSocket.SSL.CertificateFile := FConfig.ClientCertificatePath.Trim;
-      if FConfig.ClientCertificatePassword.Trim <> '' then
-        FSocket.SSL.KeyPassword := FConfig.ClientCertificatePassword.Trim;
-    end;
+  // Con SNIHost ssl_openssl3 invia SNI e verifica il nome host (SSL_set1_host)
+  FSocket.SSL.SNIHost := FConfig.Host;
 
-    Log('SSL configurato correttamente');
-  except
-    on E: Exception do
-    begin
-      Log('Errore configurazione SSL: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Impossibile configurare SSL. Verifica le librerie OpenSSL. Errore: ' + E.Message);
-    end;
+  FSocket.SSL.VerifyCert := FConfig.ValidateSSLCertificate;
+  if FConfig.CACertificatePath.Trim <> '' then
+    FSocket.SSL.CertCAFile := FConfig.CACertificatePath.Trim;
+
+  if FConfig.ClientCertificatePath.Trim <> '' then
+  begin
+    FSocket.SSL.CertificateFile := FConfig.ClientCertificatePath.Trim;
+
+    if FConfig.ClientCertificatePassword.Trim <> '' then
+      FSocket.SSL.KeyPassword := FConfig.ClientCertificatePassword.Trim;
   end;
+
+  FSocket.SSLDoConnect;
+  if FSocket.LastError <> 0 then
+    raise EvmRedisConnectionException.CreateFmt('Errore handshake SSL: %s %s',
+      [FSocket.LastErrorDesc, FSocket.SSL.LastErrorDesc]);
 end;
 
-procedure TvmRedisSynapseTransport.InternalConnect;
+procedure TvmRedisSynapseTransport.DoConnect;
 begin
-  FSocket.Connect(FConfig.Host, IntToStr(FConfig.Port));
+  DoDisconnect;
 
+  FSocket := TTCPBlockSocket.Create;
+  FSocket.ConnectionTimeout := FConfig.ConnectionTimeout;
+  FSocket.SetSendTimeout(FConfig.WriteTimeout);
+  FSocket.SetRecvTimeout(FConfig.ReadTimeout);
+
+  FSocket.Connect(FConfig.Host, IntToStr(FConfig.Port));
   if FSocket.LastError <> 0 then
     raise EvmRedisConnectionException.Create('Errore connessione TCP: ' + FSocket.LastErrorDesc);
 
   if FConfig.UseSSL then
-  begin
-    SetupSSL;
-    FSocket.SSLDoConnect;
-    if FSocket.LastError <> 0 then
-      raise EvmRedisConnectionException.Create('Errore handshake SSL: ' + FSocket.LastErrorDesc);
-    Log('Connessione SSL stabilita');
-  end;
-
-  Log('Connesso a Redis: ' + FConfig.Host + ':' + IntToStr(FConfig.Port));
+    StartTLS;
 end;
 
-function TvmRedisSynapseTransport.ReadRawLine: string;
-var
-  lLine: AnsiString;
+procedure TvmRedisSynapseTransport.DoDisconnect;
 begin
-  lLine  := FSocket.RecvString(FConfig.ReadTimeout);
-  Result := string(lLine);
-end;
-
-procedure TvmRedisSynapseTransport.AuthenticateWithRetry;
-var
-  lRawResp: string;
-  lRetries: Integer;
-  lAuthenticated: Boolean;
-begin
-  lAuthenticated := False;
-  lRetries := 0;
-
-  if (FConfig.Username.Trim <> '') or (FConfig.Password.Trim <> '') then
-  begin
-    while (not lAuthenticated) and (lRetries <= FConfig.MaxRetries) do
-    begin
-      try
-        if FConfig.Username.Trim <> '' then
-          SendCommand(['AUTH', FConfig.Username.Trim, FConfig.Password.Trim])
-        else
-          SendCommand(['AUTH', FConfig.Password.Trim]);
-
-        lRawResp := ReadRawLine;
-
-        if lRawResp.StartsWith('+') then
-        begin
-          lAuthenticated := True;
-          Log('Autenticazione completata con successo');
-        end
-        else if lRawResp.StartsWith('-') then
-          raise EvmRedisConnectionException.Create('Autenticazione rifiutata dal server: ' + lRawResp.Substring(1))
-        else
-          raise EvmRedisConnectionException.Create('Risposta autenticazione inattesa: ' + lRawResp);
-      except
-        on E: EvmRedisConnectionException do
-          raise;
-        on E: Exception do
-        begin
-          Inc(lRetries);
-          if lRetries > FConfig.MaxRetries then
-          begin
-            Log('Autenticazione fallita dopo ' + IntToStr(lRetries) + ' tentativi', True);
-            raise EvmRedisConnectionException.Create('Autenticazione fallita: ' + E.Message);
-          end;
-          Sleep(FConfig.RetryDelayMs * lRetries);
-        end;
-      end;
-    end;
-  end;
-
-  if FConfig.Database <> 0 then
-  begin
-    SendCommand(['SELECT', IntToStr(FConfig.Database)]);
-    var lResp := ReadRawLine;
-    if not lResp.StartsWith('+') then
-      raise EvmRedisConnectionException.Create('Selezione database ' + IntToStr(FConfig.Database) + ' fallita: ' + lResp);
-    Log('Database ' + IntToStr(FConfig.Database) + ' selezionato');
-  end;
-end;
-
-procedure TvmRedisSynapseTransport.SetClientName;
-begin
-  if FConfig.ClientName.Trim = '' then Exit;
-  try
-    SendCommand(['CLIENT', 'SETNAME', FConfig.ClientName.Trim]);
-    var lResp := ReadRawLine;
-    if lResp.StartsWith('+') then
-      Log('Client name impostato: ' + FConfig.ClientName)
-    else
-      Log('Impossibile impostare client name: ' + lResp, True);
-  except
-    on E: Exception do
-      Log('Errore CLIENT SETNAME: ' + E.Message, True);
-  end;
-end;
-
-procedure TvmRedisSynapseTransport.Connect;
-var
-  lConnected: Boolean;
-  lRetries: Integer;
-begin
-  if FConnected then 
+  if not Assigned(FSocket) then
     Exit;
 
-  lConnected := False;
-  lRetries := 0;
-
-  while (not lConnected) and (lRetries <= FConfig.MaxRetries) do
-  begin
-    try
-      InternalConnect;
-      AuthenticateWithRetry;
-      SetClientName;
-      FConnected := True;
-      lConnected := True;
-      Log('Connessione Redis stabilita con successo');
-    except
-      on E: Exception do
-      begin
-        Inc(lRetries);
-        FSocket.CloseSocket;
-        FConnected := False;
-
-        if lRetries > FConfig.MaxRetries then
-        begin
-          Log('Connessione fallita dopo ' + IntToStr(lRetries) + ' tentativi', True);
-          raise EvmRedisConnectionException.CreateFmt(
-            'Impossibile connettersi a Redis dopo %d tentativi. Errore: %s',
-            [lRetries, E.Message]);
-        end;
-
-        Log('Tentativo ' + IntToStr(lRetries) + ' fallito, riprovo...', True);
-        Sleep(FConfig.RetryDelayMs * lRetries);
-      end;
-    end;
-  end;
-end;
-
-procedure TvmRedisSynapseTransport.Disconnect;
-begin
-  if FSocket.Socket <> INVALID_SOCKET then
-  begin
-    try
-      SendCommand(['QUIT']);
-      ReadRawLine;  // consuma +OK
-      Log('Inviato comando QUIT');
-    except
-      on E: Exception do
-        Log('Errore durante QUIT: ' + E.Message, True);
-    end;
-    try
-      FSocket.CloseSocket;
-      Log('Disconnesso da Redis');
-    except
-      on E: Exception do
-        Log('Errore chiusura connessione: ' + E.Message, True);
-    end;
-  end;
-
-  FConnected := False;
-  FPipelining := False;
-  FPipelineCount := 0;
-  FPipelineBuffer.Clear;
-end;
-
-function TvmRedisSynapseTransport.IsConnected: Boolean;
-begin
-  Result := FConnected and (FSocket.Socket <> INVALID_SOCKET);
-end;
-
-procedure TvmRedisSynapseTransport.Send(const aData: TBytes);
-var
-  lDataStr: AnsiString;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
   try
-    SetLength(lDataStr, Length(aData));
-    if Length(aData) > 0 then
-      Move(aData[0], lDataStr[1], Length(aData));
-
-    FSocket.SendString(lDataStr);
-
-    if FSocket.LastError <> 0 then
-      raise EvmRedisConnectionException.Create('Errore invio dati: ' + FSocket.LastErrorDesc);
+    FSocket.CloseSocket;
   except
     on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore invio dati: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore invio comando: ' + E.Message);
-    end;
+      Log('errore chiusura socket: ' + E.Message, True);
   end;
+
+  FreeAndNil(FSocket);
 end;
 
-procedure TvmRedisSynapseTransport.SendCommand(const aParts: array of string);
+procedure TvmRedisSynapseTransport.DoSend(const aData: TBytes);
 begin
-  if Assigned(FLogger) then
+  FSocket.ResetLastError;
+
+  var lSent := FSocket.SendBuffer(@aData[0], Length(aData));
+
+  if FSocket.LastError <> 0 then
+    raise EvmRedisConnectionException.Create(FSocket.LastErrorDesc);
+
+  if lSent <> Length(aData) then
+    raise EvmRedisConnectionException.CreateFmt('Invio interrotto: %d byte su %d', [lSent, Length(aData)]);
+end;
+
+function TvmRedisSynapseTransport.DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer;
+begin
+  FSocket.ResetLastError;
+
+  // Con il TLS i byte già decifrati possono essere in OpenSSL e non sul
+  // socket: WaitingData li vede, CanRead no
+  if (FSocket.WaitingData = 0) and (not FSocket.CanRead(aTimeoutMs)) then
   begin
-    var lCmdStr := '';
-    for var I := Low(aParts) to High(aParts) do
-    begin
-      if I > Low(aParts) then lCmdStr := lCmdStr + ' ';
-      if (I > Low(aParts)) and (UpperCase(aParts[0]) = 'AUTH') then
-        lCmdStr := lCmdStr + '***'
-      else
-        lCmdStr := lCmdStr + aParts[I];
-    end;
-    FLogger.LogCommand(lCmdStr);
+    if (FSocket.LastError <> 0) and (FSocket.LastError <> WSAETIMEDOUT) then
+      raise EvmRedisConnectionException.Create(FSocket.LastErrorDesc);
+
+    Exit(0);
   end;
 
-  Send(TvmRedisCommandSerializer.Serialize(aParts));
-end;
+  Result := FSocket.RecvBuffer(@aBuffer[aOffset], aCount);
 
-procedure TvmRedisSynapseTransport.PipelineCommand(const aParts: array of string);
-var
-  lData: TBytes;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  lData := TvmRedisCommandSerializer.Serialize(aParts);
-  FPipelineBuffer.Write(lData[0], Length(lData));
-  Inc(FPipelineCount);
-  FPipelining := True;
-
-  if Assigned(FLogger) then
-    FLogger.LogDebug(Format('Pipeline buffer: %d comandi accodati', [FPipelineCount]));
-end;
-
-function TvmRedisSynapseTransport.FlushPipeline: TBytes;
-var
-  lCount: Integer;
-begin
-  if FPipelineCount = 0 then
-  begin
-    SetLength(Result, 0);
-    Exit;
-  end;
-
-  lCount := FPipelineCount;
-  SetLength(Result, FPipelineBuffer.Size);
-  FPipelineBuffer.Position := 0;
-  FPipelineBuffer.ReadBuffer(Result[0], FPipelineBuffer.Size);
-
-  Send(Result);
-
-  FPipelineBuffer.Clear;
-  FPipelineCount := 0;
-  FPipelining := False;
-
-  if Assigned(FLogger) then
-    FLogger.LogDebug(Format('Pipeline flushed: %d comandi inviati', [lCount]));
-end;
-
-function TvmRedisSynapseTransport.IsPipelining: Boolean;
-begin
-  Result := FPipelining;
-end;
-
-function TvmRedisSynapseTransport.ReadLine: string;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  try
-    var lLine := FSocket.RecvString(FConfig.ReadTimeout);
-
-    if FSocket.LastError <> 0 then
-    begin
-      if FSocket.LastError = WSAETIMEDOUT then
-        raise EvmRedisTimeoutException.Create('Timeout lettura risposta dal server Redis')
-      else
-        raise EvmRedisConnectionException.Create('Errore lettura risposta: ' + FSocket.LastErrorDesc);
-    end;
-
-    Result := string(lLine);
-
-    if Assigned(FLogger) then
-      FLogger.LogResponse(Result);
-  except
-    on E: EvmRedisTimeoutException do
-    begin
-      Log('Timeout lettura risposta', True);
-      raise;
-    end;
-    on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore lettura risposta: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore lettura risposta: ' + E.Message);
-    end;
-  end;
-end;
-
-function TvmRedisSynapseTransport.ReadBytes(aCount: Integer): TBytes;
-var
-  lBuffer: AnsiString;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  try
-    lBuffer := FSocket.RecvBufferStr(aCount, FConfig.ReadTimeout);
-
-    if FSocket.LastError <> 0 then
-      raise EvmRedisConnectionException.Create('Errore lettura bytes: ' + FSocket.LastErrorDesc);
-
-    SetLength(Result, Length(lBuffer));
-    if Length(lBuffer) > 0 then
-      Move(lBuffer[1], Result[0], Length(lBuffer));
-  except
-    on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore lettura bytes: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore lettura dati: ' + E.Message);
-    end;
-  end;
+  if (Result <= 0) or (FSocket.LastError <> 0) then
+    raise EvmRedisConnectionException.Create('Connessione chiusa dal server: ' + FSocket.LastErrorDesc);
 end;
 
 // ---------------------------------------------------------------------------
@@ -484,7 +198,7 @@ end;
 // ---------------------------------------------------------------------------
 
 initialization
-  TvmRedisTransportRegistry.RegisterProvider('synapse',
+  TvmRedisTransportRegistry.RegisterProvider(SYNAPSE_PROVIDER,
     function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
     begin
       Result := TvmRedisSynapseTransport.New(aConfig, aLogger);

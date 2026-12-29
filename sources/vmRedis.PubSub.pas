@@ -25,6 +25,10 @@
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
   - Updated:  13/11/2026 - PubSubNumSub: dizionario liberato in caso di errore, canali duplicati ammessi (#10)
+ - Updated:   29/12/2026 - il listener aspetta i messaggi con WaitForData: il
+   silenzio oltre ReadTimeout non termina più l'ascolto, e StopListening viene
+   recepito entro LISTEN_POLL_MS (#5). Disconnect aspetta la fine
+   dell'ascolto prima di chiudere il socket (parte di #19)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub;
@@ -32,7 +36,7 @@ unit vmRedis.PubSub;
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Generics.Collections,
+  System.SysUtils, System.Classes, System.SyncObjs, System.Generics.Collections,
   vmRedis.Types,
   vmRedis.Response,
   vmRedis.Protocol,
@@ -88,6 +92,12 @@ type
   // Implementazione Subscriber
   TvmRedisPubSubClient = class(TInterfacedObject, IvmRedisPubSubClient)
   strict private
+    const
+      // Ogni quanto il listener controlla se deve fermarsi
+      LISTEN_POLL_MS = 250;
+      // Attesa massima della fine dell'ascolto in Disconnect
+      LISTEN_STOP_TIMEOUT_MS = 5000;
+  strict private
     FTransport: IvmRedisTransport;
     FParser: TvmRedisProtocolParser;
     FConfig: TvmRedisConnectionConfig;
@@ -95,12 +105,15 @@ type
     FCallback: TvmRedisMessageCallback;
     FIsListening: Boolean;
     FStopRequested: Boolean;
+    FListenerThreadId: TThreadID;
+    FListenerDone: TEvent;   // segnalato quando nessun ascolto è in corso
     FSubscribedChannels: TList<string>;
     FSubscribedPatterns: TList<string>;
 
     function  ParsePubSubMessage(aResponse: IvmRedisResponse): TvmRedisPubSubMessage;
     procedure SendCommand(const aParts: array of string);
     procedure ProcessMessage(const aMessage: TvmRedisPubSubMessage);
+    procedure WaitListenerDone;
   private
     procedure Connect;
     procedure Disconnect;
@@ -168,14 +181,18 @@ begin
   FParser := TvmRedisProtocolParser.Create(FTransport);
   FIsListening := False;
   FStopRequested := False;
+  FListenerDone := TEvent.Create(nil, True, True, '');
   FSubscribedChannels := TList<string>.Create;
   FSubscribedPatterns := TList<string>.Create;
 end;
 
 destructor TvmRedisPubSubClient.Destroy;
 begin
-  StopListening;
-  Disconnect;
+  // Costruttore fallito (per esempio provider non registrato)
+  if Assigned(FTransport) then
+    Disconnect;
+
+  FreeAndNil(FListenerDone);
   FreeAndNil(FSubscribedPatterns);
   FreeAndNil(FSubscribedChannels);
   FreeAndNil(FParser);
@@ -188,9 +205,26 @@ begin
   if Assigned(FLogger) then FLogger.LogInfo('PubSub Client connesso');
 end;
 
+procedure TvmRedisPubSubClient.WaitListenerDone;
+begin
+  // Disconnect chiamato da un callback: il thread è quello del listener, che
+  // esce dal ciclo appena il callback ritorna
+  if (not Assigned(FListenerDone)) or (TThread.CurrentThread.ThreadID = FListenerThreadId) then
+    Exit;
+
+  // Attesa limitata: un callback fermo su TThread.Synchronize aspetterebbe
+  // proprio questo thread
+  if (FListenerDone.WaitFor(LISTEN_STOP_TIMEOUT_MS) <> wrSignaled) and Assigned(FLogger) then
+    FLogger.LogWarning('Il listener Pub/Sub non si è fermato in tempo');
+end;
+
 procedure TvmRedisPubSubClient.Disconnect;
 begin
   StopListening;
+
+  // Il socket non va chiuso mentre il listener lo sta leggendo
+  WaitListenerDone;
+
   FTransport.Disconnect;
   if Assigned(FLogger) then 
     FLogger.LogInfo('PubSub Client disconnesso');
@@ -304,7 +338,7 @@ begin
   if lItemCount < 2 then
     raise EvmRedisProtocolException.Create('Formato messaggio Pub/Sub non valido');
 
-  FillChar(Result, SizeOf(Result), 0);
+  Result := Default(TvmRedisPubSubMessage);
   Result.MessageType := TvmRedisMessageType.FromString(lItems[0].AsString.ToLower);
 
   case Result.MessageType of
@@ -355,8 +389,14 @@ begin
   if not IsConnected then 
     raise EvmRedisConnectionException.Create('Client non connesso');
 
+  // Un ascolto precedente può essere ancora in chiusura su un altro thread:
+  // FStopRequested := False lo farebbe ripartire
+  WaitListenerDone;
+
   FIsListening := True;
   FStopRequested := False;
+  FListenerThreadId := TThread.CurrentThread.ThreadID;
+  FListenerDone.ResetEvent;
   if Assigned(FLogger) then 
     FLogger.LogInfo('Avvio ascolto messaggi Pub/Sub...');
 
@@ -364,6 +404,10 @@ begin
     while FIsListening and (not FStopRequested) do
     begin
       try
+        // Nessun messaggio non è un errore: si torna a controllare lo stop
+        if not FTransport.WaitForData(LISTEN_POLL_MS) then
+          Continue;
+
         var lResponse := FParser.Parse;
         if not lResponse.IsNull then
           ProcessMessage(ParsePubSubMessage(lResponse));
@@ -384,6 +428,9 @@ begin
     FIsListening := False;
     if Assigned(FLogger) then 
       FLogger.LogInfo('Ascolto messaggi Pub/Sub terminato');
+
+    FListenerThreadId := 0;
+    FListenerDone.SetEvent;
   end;
 end;
 
@@ -411,7 +458,10 @@ end;
 
 destructor TvmRedisPubSubPublisher.Destroy;
 begin
-  Disconnect;
+  // Costruttore fallito (per esempio provider non registrato)
+  if Assigned(FTransport) then
+    Disconnect;
+
   FreeAndNil(FParser);
   inherited;
 end;

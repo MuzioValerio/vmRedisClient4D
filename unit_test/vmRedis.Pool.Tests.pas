@@ -32,6 +32,8 @@
 
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - transport e server da vmRedis.Tests.Config (punti 24, 27);
+   test sullo Shutdown con connessioni in uso (punto 39)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Pool.Tests;
@@ -194,9 +196,21 @@ type
     procedure Test_Pool_Shutdown_ClosesAllConnections;
     [Test]
     procedure Test_Pool_Shutdown_AlreadyShutdown;
+    [Test]
+    procedure Test_Pool_Shutdown_AcquireRaises;
+    [Test]
+    procedure Test_Pool_Shutdown_UnblocksWaitingAcquire;
+    [Test]
+    procedure Test_Pool_Shutdown_DuringReset;
+    [Test]
+    procedure Test_Pool_InvalidConfig_RaisesConfigException;
   end;
 
 implementation
+
+uses
+  System.Diagnostics,
+  vmRedis.Tests.Config;
 
 { TvmRedisPoolTests }
 
@@ -209,15 +223,11 @@ begin
   FPoolConfig.ValidationInterval := 10000;
   FPoolConfig.EnableHealthCheck := True;
 
-  FRedisConfig := TvmRedisConnectionConfig.Localhost(0);
+  FRedisConfig := TestConfig;
   FRedisConfig.ConnectionTimeout := 3000;
   FRedisConfig.ReadTimeout := 3000;
 
-  // Utilizzo di Grijjy come Transport
-  FTransport := 'grijjy';
-
-  // Utilizzo di Synapse come Transport
-//  FTransport := 'synapse';
+  FTransport := TestTransport;
 
   FPool := TvmRedisConnectionPool.New(FPoolConfig, FRedisConfig, nil, FTransport);
 end;
@@ -265,7 +275,7 @@ begin
     begin
       lConfig.Validate;
     end,
-    Exception, 'Dovrebbe sollevare eccezione per MinConnections negativo'
+    EvmRedisConfigException, 'Dovrebbe sollevare eccezione per MinConnections negativo'
   );
 end;
 
@@ -281,7 +291,7 @@ begin
     begin
       lConfig.Validate;
     end,
-    Exception, 'Dovrebbe sollevare eccezione se MaxConnections < MinConnections'
+    EvmRedisConfigException, 'Dovrebbe sollevare eccezione se MaxConnections < MinConnections'
   );
 end;
 
@@ -420,11 +430,7 @@ begin
   lFastConfig.MaxConnections := 1;
   lFastConfig.AcquireTimeout := 100;  // 100ms
 
-  // Utilizzo di Grijjy come Transport
-  lFastPool := TvmRedisConnectionPool.New(lFastConfig, FRedisConfig, nil, 'grijjy');
-
-  // Utilizzo di Synapse come Transport
-//  lFastPool := TvmRedisConnectionPool.New(lFastConfig, FRedisConfig, nil, 'synapse');
+  lFastPool := TvmRedisConnectionPool.New(lFastConfig, FRedisConfig, nil, FTransport);
 
   lFastPool.Initialize;
 
@@ -1277,7 +1283,15 @@ begin
 
   FPool.Shutdown;
 
-  Assert.AreEqual(0, FPool.GetStats.TotalConnections, 'Tutte le connessioni dovrebbero essere chiuse');
+  // Le connessioni in uso appartengono a chi le ha prese (#39)
+  Assert.AreEqual(2, FPool.GetStats.TotalConnections, 'Le connessioni in uso restano fino al rilascio');
+  Assert.AreEqual(2, FPool.GetStats.ActiveConnections, 'Le connessioni restanti sono quelle in uso');
+  Assert.IsTrue(lClient1.Ping, 'Una connessione in uso deve funzionare fino al rilascio');
+
+  FPool.ReleaseConnection(lClient1);
+  FPool.ReleaseConnection(lClient2);
+
+  Assert.AreEqual(0, FPool.GetStats.TotalConnections, 'Dopo il rilascio tutte le connessioni dovrebbero essere chiuse');
 end;
 
 procedure TvmRedisPoolTests.Test_Pool_Shutdown_AlreadyShutdown;
@@ -1293,6 +1307,117 @@ begin
     nil,
     'Doppio shutdown non dovrebbe causare errore'
   );
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_Shutdown_AcquireRaises;
+begin
+  FPool.Initialize;
+  FPool.Shutdown;
+
+  Assert.WillRaise(
+    procedure
+    begin
+      FPool.AcquireConnection;
+    end,
+    EvmRedisException,
+    'Dopo lo shutdown non si possono prendere connessioni');
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_Shutdown_UnblocksWaitingAcquire;
+var
+  lErrorClass: string;
+  lWaitedMs: Int64;
+begin
+  var lConfig := FPoolConfig;
+  lConfig.MinConnections := 1;
+  lConfig.MaxConnections := 1;
+  lConfig.AcquireTimeout := 20000;
+
+  var lPool := TvmRedisConnectionPool.New(lConfig, FRedisConfig, nil, FTransport);
+  lPool.Initialize;
+  var lClient := lPool.AcquireConnection;
+
+  lErrorClass := '';
+  lWaitedMs := 0;
+
+  var lThread := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      var lWatch := TStopwatch.StartNew;
+      try
+        lPool.AcquireConnection;
+      except
+        on E: Exception do
+          lErrorClass := E.ClassName;
+      end;
+      lWaitedMs := lWatch.ElapsedMilliseconds;
+    end);
+  lThread.FreeOnTerminate := False;
+  lThread.Start;
+  try
+    Sleep(300);
+    lPool.Shutdown;
+    lThread.WaitFor;
+  finally
+    lThread.Free;
+  end;
+
+  Assert.AreEqual('EvmRedisException', lErrorClass, 'L''attesa dovrebbe finire per lo shutdown, non per il timeout');
+  Assert.IsTrue(lWaitedMs < 5000, Format('Attesa troppo lunga: %d ms', [lWaitedMs]));
+
+  lPool.ReleaseConnection(lClient);
+  Assert.AreEqual(0, lPool.GetStats.TotalConnections);
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_Shutdown_DuringReset;
+var
+  lErrors: Integer;
+begin
+  lErrors := 0;
+
+  for var I := 1 to 15 do
+  begin
+    var lPool := NewSingleConnectionPool(True);
+    var lClient := lPool.AcquireConnection;
+
+    var lThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        try
+          lPool.ReleaseConnection(lClient);
+        except
+          TInterlocked.Increment(lErrors);
+        end;
+      end);
+    lThread.FreeOnTerminate := False;
+    lThread.Start;
+    try
+      // Ritardi diversi per cadere prima, durante e dopo il RESET
+      Sleep(I * 3);
+      lPool.Shutdown;
+      lThread.WaitFor;
+    finally
+      lThread.Free;
+    end;
+
+    Assert.AreEqual(0, lPool.GetStats.TotalConnections, 'Nessuna connessione dovrebbe restare aperta');
+  end;
+
+  Assert.AreEqual(0, lErrors, 'Il rilascio durante lo shutdown non dovrebbe dare errori');
+end;
+
+procedure TvmRedisPoolTests.Test_Pool_InvalidConfig_RaisesConfigException;
+begin
+  Assert.WillRaise(
+    procedure
+    begin
+      var lConfig := FPoolConfig;
+      lConfig.MinConnections := 5;
+      lConfig.MaxConnections := 1;
+      TvmRedisConnectionPool.New(lConfig, FRedisConfig, nil, FTransport);
+    end,
+    EvmRedisConfigException,
+    'Dovrebbe emergere l''errore di validazione, non un access violation');
 end;
 
 {$ENDREGION}

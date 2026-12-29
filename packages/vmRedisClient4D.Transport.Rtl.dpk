@@ -1,0 +1,64 @@
+﻿{-----------------------------------------------------------------------------
+ Project: vmRedisClient4D
+ Unit Name: vmRedisClient4D.Transport.Rtl.dpk
+ Copyright (C) 2025-2030 Muzio Valerio
+ Author: Muzio Valerio
+ Date: 22-dic-2026
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+
+ Info:
+  - Package runtime del transport 'rtl' (System.Net.Socket).
+  - Richiede il package vmRedisClient4D; nessuna libreria esterna.
+  - Senza SSL/TLS: per il TLS usare 'synapse', 'grijjy' o 'indy'.
+-----------------------------------------------------------------------------}
+
+package vmRedisClient4D.Transport.Rtl;
+
+{$IFDEF IMPLICITBUILDING This IFDEF should not be used by users}
+{$ALIGN 8}
+{$ASSERTIONS ON}
+{$BOOLEVAL OFF}
+{$DEBUGINFO OFF}
+{$EXTENDEDSYNTAX ON}
+{$IMPORTEDDATA ON}
+{$IOCHECKS ON}
+{$LOCALSYMBOLS ON}
+{$LONGSTRINGS ON}
+{$OPENSTRINGS ON}
+{$OPTIMIZATION OFF}
+{$OVERFLOWCHECKS OFF}
+{$RANGECHECKS OFF}
+{$REFERENCEINFO ON}
+{$SAFEDIVIDE OFF}
+{$STACKFRAMES ON}
+{$TYPEDADDRESS OFF}
+{$VARSTRINGCHECKS ON}
+{$WRITEABLECONST OFF}
+{$MINENUMSIZE 1}
+{$IMAGEBASE $400000}
+{$DEFINE DEBUG}
+{$ENDIF IMPLICITBUILDING}
+{$DESCRIPTION 'vmRedisClient4D - RTL socket transport'}
+{$LIBSUFFIX AUTO}
+{$RUNONLY}
+{$IMPLICITBUILD OFF}
+
+requires
+  rtl,
+  vmRedisClient4D;
+
+contains
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas';
+
+end.

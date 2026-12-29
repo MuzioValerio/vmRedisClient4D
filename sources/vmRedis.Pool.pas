@@ -63,6 +63,12 @@
    CreateReservedConnection); ResetState al rilascio fuori dal lock;
    FWaitingRequests con TInterlocked, TotalAcquired e AverageAcquireTimeMs
    aggiornati sotto il lock.
+ - Updated:   29/12/2026 - Shutdown distrugge solo le connessioni libere;
+   quelle in uso le distrugge ReleaseConnection, così ResetState, PING e
+   SELECT fuori dal lock non lavorano su oggetti liberati. InternalAcquire
+   non attende e non consegna connessioni durante lo shutdown. Destroy non
+   va più in AV se il costruttore fallisce in Validate (#39).
+   TvmRedisPoolConfig.Validate solleva EvmRedisConfigException (#21)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Pool;
@@ -305,19 +311,19 @@ end;
 procedure TvmRedisPoolConfig.Validate;
 begin
   if MinConnections < 0 then
-    raise Exception.Create('MinConnections deve essere >= 0');
+    raise EvmRedisConfigException.Create('MinConnections deve essere >= 0');
 
   if MaxConnections < MinConnections then
-    raise Exception.Create('MaxConnections deve essere >= MinConnections');
+    raise EvmRedisConfigException.Create('MaxConnections deve essere >= MinConnections');
 
   if AcquireTimeout <= 0 then
-    raise Exception.Create('AcquireTimeout deve essere > 0');
+    raise EvmRedisConfigException.Create('AcquireTimeout deve essere > 0');
 
   if IdleTimeout <= 0 then
-    raise Exception.Create('IdleTimeout deve essere > 0');
+    raise EvmRedisConfigException.Create('IdleTimeout deve essere > 0');
 
   if ValidationInterval <= 0 then
-    raise Exception.Create('ValidationInterval deve essere > 0');
+    raise EvmRedisConfigException.Create('ValidationInterval deve essere > 0');
 end;
 
 { TvmRedisPoolStats }
@@ -543,11 +549,20 @@ end;
 
 destructor TvmRedisConnectionPool.Destroy;
 begin
-  Shutdown;
+  // Costruttore fallito in Validate: FLock e FConnections non esistono ancora
+  if Assigned(FLock) then
+    Shutdown;
+
+  // Connessioni prese e mai restituite: le libera la lista (OwnsObjects) (#39)
+  if Assigned(FConnections) and (FConnections.Count > 0) and Assigned(FLogger) then
+    FLogger.LogWarning(Format('Pool distrutto con %d connessioni mai rilasciate', [FConnections.Count]));
+
   if Assigned(FConnections) then
     FreeAndNil(FConnections);
+
   if Assigned(FLock) then
     FreeAndNil(FLock);
+
   inherited Destroy;
 end;
 
@@ -576,6 +591,8 @@ begin
 end;
 
 procedure TvmRedisConnectionPool.Shutdown;
+var
+  lInUse: Integer;
 begin
   FLock.Enter;
   try
@@ -587,9 +604,18 @@ begin
     if Assigned(FLogger) then
       FLogger.LogInfo('Shutdown pool in corso...');
 
-    // Distruggi tutte le connessioni
+    // Distrugge solo le connessioni libere. Quelle in uso appartengono al
+    // thread che le sta usando, anche fuori dal lock (ResetState, PING,
+    // SELECT): le distrugge ReleaseConnection quando tornano al pool (#39)
+    lInUse := 0;
     for var I := FConnections.Count - 1 downto 0 do
     begin
+      if FConnections[I].InUse then
+      begin
+        Inc(lInUse);
+        Continue;
+      end;
+
       try
         DestroyConnection(FConnections[I]);
         Inc(FStats.TotalDestroyed);
@@ -600,10 +626,11 @@ begin
       end;
     end;
 
-    FConnections.Clear;
-
     if Assigned(FLogger) then
     begin
+      if lInUse > 0 then
+        FLogger.LogWarning(Format('Shutdown: %d connessioni ancora in uso, verranno chiuse al rilascio', [lInUse]));
+
       FLogger.LogInfo('Pool shutdown completato');
       LogStats;
     end;
@@ -777,6 +804,10 @@ begin
 
       FLock.Enter;
       try
+        // Shutdown arrivato mentre si aspettava una connessione libera (#39)
+        if FShutdown then
+          raise EvmRedisException.Create('Pool in fase di shutdown');
+
         CleanupIfDue;
         lConnection := FindIdleConnection(lNeedsValidation);
 
@@ -842,17 +873,26 @@ begin
       end;
     end;
 
-    Result := lConnection.Client;
-
     var lElapsed := MilliSecondsBetween(Now, lStart);
 
     FLock.Enter;
     try
+      // Shutdown arrivato durante creazione, PING o SELECT: la connessione
+      // è ancora nostra (InUse), la distruggiamo invece di consegnarla (#39)
+      if FShutdown then
+      begin
+        DestroyConnection(lConnection);
+        Inc(FStats.TotalDestroyed);
+        raise EvmRedisException.Create('Pool in fase di shutdown');
+      end;
+
       UpdateAcquireTime(lElapsed);
       Inc(FStats.TotalAcquired);
     finally
       FLock.Leave;
     end;
+
+    Result := lConnection.Client;
 
     if Assigned(FLogger) then
       FLogger.LogDebug(Format('Connessione acquisita in %d ms (db=%d)', [lElapsed, lConnection.CurrentDb]));
@@ -874,6 +914,7 @@ end;
 procedure TvmRedisConnectionPool.ReleaseConnection(aClient: IvmRedisClient);
 var
   lConn: TvmPooledConnection;
+  lShutdown: Boolean;
 begin
   if not Assigned(aClient) then
     Exit;
@@ -881,6 +922,8 @@ begin
   lConn := nil;
   FLock.Enter;
   try
+    lShutdown := FShutdown;
+
     for var lItem in FConnections do
     begin
       if lItem.Client = aClient then
@@ -901,16 +944,26 @@ begin
     Exit;
   end;
 
+  // lConn è ancora InUse: nessun altro thread la distrugge, nemmeno Shutdown (#39),
+  // quindi si può usare fuori dal lock. Durante lo shutdown verrà distrutta
+  // comunque: il RESET sarebbe un round trip inutile.
   var lDirty := aClient.IsInTransaction or aClient.IsWatching or aClient.IsPipelineActive;
-  var lResetFailed := (not lDirty) and FConfig.ResetOnRelease and (not lConn.ResetState);
+  var lResetFailed := (not lShutdown) and (not lDirty) and FConfig.ResetOnRelease and (not lConn.ResetState);
 
   FLock.Enter;
   try
-    // Rimossa nel frattempo (per esempio da Shutdown): non va più toccata
+    // Controllo difensivo: dopo il #39 una connessione InUse la toglie dalla
+    // lista solo chi la possiede, quindi qui dovrebbe esserci sempre
     if FConnections.IndexOf(lConn) < 0 then
       Exit;
 
-    if lDirty then
+    if FShutdown then
+    begin
+      // Shutdown arrivato mentre la connessione era in uso: la chiude chi la rilascia
+      DestroyConnection(lConn);
+      Inc(FStats.TotalDestroyed);
+    end
+    else if lDirty then
     begin
       if Assigned(FLogger) then
         FLogger.LogWarning('Connessione rilasciata con MULTI/WATCH/pipeline aperti: viene distrutta');

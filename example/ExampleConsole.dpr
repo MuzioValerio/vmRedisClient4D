@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: ExampleConsole
  Unit Name: ExampleConsole
  Copyright (C) 2025-2026 Muzio Valerio
@@ -45,7 +45,10 @@ uses
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Transport.Synapse in '..\sources\vmRedis.Transport.Synapse.pas',
   vmRedis.Types in '..\sources\vmRedis.Types.pas',
-  vmRedis.Transport.Grijjy in '..\sources\vmRedis.Transport.Grijjy.pas';
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas',
+  vmRedis.Transport.Indy in '..\sources\vmRedis.Transport.Indy.pas',
+  Example.Transport in 'Example.Transport.pas';
 
 var
   Response: IvmRedisResponse;
@@ -54,14 +57,15 @@ procedure esempio_1;
 var
   lConfig: TvmRedisConnectionConfig;
 begin
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
+
   writeln(lConfig.Host);
   Writeln(lConfig.Port);
 
-  // usa il Transport Grijjy per la connessione
-//  var lRedisClient := TvmRedisClient.New(lConfig, nil, 'grijjy');
-
-  // usa il Transport Synapse per la connessione
-  var lRedisClient := TvmRedisClient.New(lConfig, nil, 'synapse');
+  // Transport scelto all'avvio (vedi Example.Transport)
+  var lRedisClient := TvmRedisClient.New(lConfig, nil, ExampleTransport);
 
   lRedisClient.Connect;
   if lRedisClient.IsConnected then
@@ -84,6 +88,8 @@ begin
 end;
 
 begin
+  SelectExampleTransport;
+
   try
     esempio_1;
   except

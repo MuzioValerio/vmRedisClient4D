@@ -12,6 +12,15 @@
         <Projects Include="vmRedisClient4D.Transport.Grijjy.dproj">
             <Dependencies>vmRedisClient4D.dproj</Dependencies>
         </Projects>
+        <Projects Include="vmRedisClient4D.Transport.Rtl.dproj">
+            <Dependencies>vmRedisClient4D.dproj</Dependencies>
+        </Projects>
+        <Projects Include="vmRedisClient4D.Transport.Indy.dproj">
+            <Dependencies>vmRedisClient4D.dproj</Dependencies>
+        </Projects>
+        <Projects Include="vmRedisClient4D.Transport.Indy.TaurusTLS.dproj">
+            <Dependencies>vmRedisClient4D.Transport.Indy.dproj</Dependencies>
+        </Projects>
     </ItemGroup>
     <ProjectExtensions>
         <Borland.Personality>Default.Personality.12</Borland.Personality>
@@ -47,14 +56,41 @@
     <Target Name="vmRedisClient4D_Transport_Grijjy:Make" DependsOnTargets="vmRedisClient4D:Make">
         <MSBuild Projects="vmRedisClient4D.Transport.Grijjy.dproj" Targets="Make"/>
     </Target>
+    <Target Name="vmRedisClient4D_Transport_Rtl" DependsOnTargets="vmRedisClient4D">
+        <MSBuild Projects="vmRedisClient4D.Transport.Rtl.dproj"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Rtl:Clean" DependsOnTargets="vmRedisClient4D:Clean">
+        <MSBuild Projects="vmRedisClient4D.Transport.Rtl.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Rtl:Make" DependsOnTargets="vmRedisClient4D:Make">
+        <MSBuild Projects="vmRedisClient4D.Transport.Rtl.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy" DependsOnTargets="vmRedisClient4D">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.dproj"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy:Clean" DependsOnTargets="vmRedisClient4D:Clean">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy:Make" DependsOnTargets="vmRedisClient4D:Make">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy_TaurusTLS" DependsOnTargets="vmRedisClient4D_Transport_Indy">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.TaurusTLS.dproj"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy_TaurusTLS:Clean" DependsOnTargets="vmRedisClient4D_Transport_Indy:Clean">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.TaurusTLS.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="vmRedisClient4D_Transport_Indy_TaurusTLS:Make" DependsOnTargets="vmRedisClient4D_Transport_Indy:Make">
+        <MSBuild Projects="vmRedisClient4D.Transport.Indy.TaurusTLS.dproj" Targets="Make"/>
+    </Target>
     <Target Name="Build">
-        <CallTarget Targets="vmRedisClient4D;vmRedisClient4D_Transport_Synapse;vmRedisClient4D_Transport_Grijjy"/>
+        <CallTarget Targets="vmRedisClient4D;vmRedisClient4D_Transport_Synapse;vmRedisClient4D_Transport_Grijjy;vmRedisClient4D_Transport_Rtl;vmRedisClient4D_Transport_Indy;vmRedisClient4D_Transport_Indy_TaurusTLS"/>
     </Target>
     <Target Name="Clean">
-        <CallTarget Targets="vmRedisClient4D:Clean;vmRedisClient4D_Transport_Synapse:Clean;vmRedisClient4D_Transport_Grijjy:Clean"/>
+        <CallTarget Targets="vmRedisClient4D:Clean;vmRedisClient4D_Transport_Synapse:Clean;vmRedisClient4D_Transport_Grijjy:Clean;vmRedisClient4D_Transport_Rtl:Clean;vmRedisClient4D_Transport_Indy:Clean;vmRedisClient4D_Transport_Indy_TaurusTLS:Clean"/>
     </Target>
     <Target Name="Make">
-        <CallTarget Targets="vmRedisClient4D:Make;vmRedisClient4D_Transport_Synapse:Make;vmRedisClient4D_Transport_Grijjy:Make"/>
+        <CallTarget Targets="vmRedisClient4D:Make;vmRedisClient4D_Transport_Synapse:Make;vmRedisClient4D_Transport_Grijjy:Make;vmRedisClient4D_Transport_Rtl:Make;vmRedisClient4D_Transport_Indy:Make;vmRedisClient4D_Transport_Indy_TaurusTLS:Make"/>
     </Target>
     <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
 </Project>

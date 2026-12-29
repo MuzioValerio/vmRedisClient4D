@@ -45,7 +45,10 @@ uses
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Transport.Synapse in '..\sources\vmRedis.Transport.Synapse.pas',
   vmRedis.Types in '..\sources\vmRedis.Types.pas',
-  vmRedis.Transport.Grijjy in '..\sources\vmRedis.Transport.Grijjy.pas';
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas',
+  vmRedis.Transport.Indy in '..\sources\vmRedis.Transport.Indy.pas',
+  Example.Transport in 'Example.Transport.pas';
 
 procedure Example_HealthCheck_Detailed;
 var
@@ -57,16 +60,14 @@ begin
   WriteLn('=== Esempio HealthCheck Dettagliato ===');
   WriteLn;
 
-  lConfig.Host := 'localhost';
-  lConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
 
   lLogger := TvmSimpleRedisLogger.New();
 
-  // Usa il Transport Grijjy per la connessione
-//  lClient := TvmRedisClient.New(lConfig, lLogger, 'grijjy');
-
-  // Usa il Transport Synapse per la connessione
-  lClient := TvmRedisClient.New(lConfig, lLogger, 'synapse');
+  // Transport scelto all'avvio (vedi Example.Transport)
+  lClient := TvmRedisClient.New(lConfig, lLogger, ExampleTransport);
 
   try
     WriteLn('Connessione a Redis...');
@@ -112,12 +113,13 @@ begin
   WriteLn('(Controlla Redis ogni 5 secondi, premi CTRL+C per uscire)');
   WriteLn;
 
-  lConfig.Host := 'localhost';
-  lConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
   lConfig.MaxRetries := 3;
 
   lLogger := TvmSimpleRedisLogger.New();
-  lClient := TvmRedisClient.New(lConfig, lLogger, 'grijjy');
+  lClient := TvmRedisClient.New(lConfig, lLogger, ExampleTransport);
 
   lCheckCount := 0;
   lFailCount := 0;
@@ -184,6 +186,8 @@ begin
 end;
 
 begin
+  SelectExampleTransport;
+
   try
     Example_HealthCheck_Detailed;
     Example_HealthCheck_Monitoring

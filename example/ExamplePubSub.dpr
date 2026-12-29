@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: ExamplePooling
  Unit Name: ExamplePubSub
  Copyright (C) 2025-2026 Muzio Valerio
@@ -41,11 +41,14 @@ uses
   vmRedis.Protocol in '..\sources\vmRedis.Protocol.pas',
   vmRedis.PubSub in '..\sources\vmRedis.PubSub.pas',
   vmRedis.Response in '..\sources\vmRedis.Response.pas',
-  vmRedis.Transport.Grijjy in '..\sources\vmRedis.Transport.Grijjy.pas',
   vmRedis.Transport.Intf in '..\sources\vmRedis.Transport.Intf.pas',
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Transport.Synapse in '..\sources\vmRedis.Transport.Synapse.pas',
-  vmRedis.Types in '..\sources\vmRedis.Types.pas';
+  vmRedis.Types in '..\sources\vmRedis.Types.pas',
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas',
+  vmRedis.Transport.Indy in '..\sources\vmRedis.Transport.Indy.pas',
+  Example.Transport in 'Example.Transport.pas';
 
 // ----------------------------------------------------------------------------
 // Pattern 1: Uso diretto del lRedisClient principale per comandi normali + PUBLISH
@@ -55,15 +58,14 @@ var
   lConfig: TvmRedisConnectionConfig;
   lRedisClient: IvmRedisClient;
 begin
-  lConfig.Host := 'localhost';
-  lConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
   lConfig.ConnectionTimeout := 5000;
   lConfig.ReadTimeout := 30000;
 
-  // Usa il Transport Grijjy per la connessione
-//  lRedisClient := TvmRedisClient.New(lConfig, nil, 'grijjy');
-  // Usa il Transport Synapse per la connessione
-  lRedisClient := TvmRedisClient.New(lConfig, nil, 'synapse');
+  // Transport scelto all'avvio (vedi Example.Transport)
+  lRedisClient := TvmRedisClient.New(lConfig, nil, ExampleTransport);
 
   lRedisClient.Connect;
   try
@@ -86,13 +88,14 @@ procedure DedicatedClientsExample;
 var
   lConfig: TvmRedisConnectionConfig;
 begin
-  lConfig.Host := 'localhost';
-  lConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
   lConfig.ConnectionTimeout := 5000;
   lConfig.ReadTimeout := 30000;
 
   // Client principale per le operazioni normali
-  var lMainClient := TvmRedisClient.New(lConfig, nil, 'grijjy');
+  var lMainClient := TvmRedisClient.New(lConfig, nil, ExampleTransport);
   lMainClient.Connect;
 
   // Publisher dedicato
@@ -242,12 +245,13 @@ procedure UseEventManager;
 var
   lConfig: TvmRedisConnectionConfig;
 begin
-  lConfig.Host := 'localhost';
-  lConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lConfig.Host := ExampleHost;
+  lConfig.Port := ExamplePort;
   lConfig.ConnectionTimeout := 5000;
   lConfig.ReadTimeout := 30000;
 
-  var lManager := TvmRedisEventManager.Create(lConfig, nil, 'grijjy');
+  var lManager := TvmRedisEventManager.Create(lConfig, nil, ExampleTransport);
   try
     lManager.StartEventListening(
       procedure(const Msg: TvmRedisPubSubMessage)
@@ -321,6 +325,8 @@ var
   continua: Boolean;
 
 begin
+  SelectExampleTransport;
+
   continua := True;
 
   try

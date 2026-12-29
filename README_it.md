@@ -57,7 +57,7 @@ Client Redis nativo per Delphi con supporto completo per protocollo RESP, connec
 - ✅ **Health Check** — Monitoraggio dettagliato con timestamp, ping time e stato trasporto
 - ✅ **Logging** — Sistema estensibile via `IvmRedisLogger` (Command/Response/Error/Warning/Info/Debug)
 - ✅ **Comando generico** — `ExecuteCommand` come escape hatch per qualsiasi comando Redis
-- ✅ **Transport Layer pluggabile** — `IvmRedisTransport` unificata, Registry con auto-registrazione, supporto Synapse e GrijjyFoundation
+- ✅ **Transport Layer pluggabile** — `IvmRedisTransport` unificata, Registry con auto-registrazione, provider Synapse, RTL, Indy e GrijjyFoundation
 
 ### Comandi supportati per tipo
 - **Stringhe** — SET, GET, MGET, MSET, MSETNX, GETSET, SETEX, PSETEX, SETNX, GETEX, GETEXPERSIST, GETDEL, APPEND, STRLEN, SETRANGE, GETRANGE, INCR, INCRBY, INCRBYFLOAT, DECR, DECRBY
@@ -76,7 +76,7 @@ Client Redis nativo per Delphi con supporto completo per protocollo RESP, connec
 - `EXPIRETIME` / `PEXPIRETIME` (Redis 7+)
 
 ### Compatibilità
-- Delphi 10.4 Sydney e superiori — Windows 32-bit e 64-bit, Linux, macOS (con Grijjy)
+- Delphi 10.4 Sydney e superiori — Windows 32-bit e 64-bit, Linux (con RTL o Grijjy)
 - Managed records con Initialize/Finalize/Assign operator
 - Interface-based design per gestione automatica della memoria
 - Amazon ElastiCache e Azure Cache for Redis
@@ -90,7 +90,10 @@ Client Redis nativo per Delphi con supporto completo per protocollo RESP, connec
 - Redis Server 6.x, 7.x o 8.x
 - [Synapse](https://github.com/geby/synapse) — inclusa nel progetto (transport `synapse`, default)
 - [GrijjyFoundation](https://github.com/grijjy/GrijjyFoundation) — inclusa nel progetto (transport `grijjy`, cross-platform)
-- OpenSSL 3.x DLL (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) — solo per SSL/TLS con Synapse
+- Nessuna libreria esterna per i transport `rtl` (solo RTL di Delphi) e `indy` (Indy è incluso in Delphi)
+- [TaurusTLS](https://github.com/JPeterMugaas/TaurusTLS) — da installare a parte, solo per SSL/TLS con `indy`
+- OpenSSL 3.x DLL (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`; a 32 bit `libssl-3.dll`, `libcrypto-3.dll`) — solo per SSL/TLS con Synapse o con `indy` + TaurusTLS
+- OpenSSL 1.0.x DLL (`ssleay32.dll`, `libeay32.dll`) — **sempre necessarie** se linki il transport `grijjy`, anche senza SSL/TLS (vedi [Provider Grijjy](#provider-grijjy-cross-platform))
 
 ---
 
@@ -114,16 +117,20 @@ vmRedisClient4D\GrijjyFoundation
 
 ### Opzione 2 — Package runtime
 
-La cartella `packages` contiene tre package solo runtime (la libreria non ha componenti design-time). Il nucleo non dipende da Synapse né da GrijjyFoundation: ogni transport è un package separato, quindi compili solo quelli che ti servono.
+La cartella `packages` contiene sei package solo runtime (la libreria non ha componenti design-time). Il nucleo non dipende da nessuna libreria di terze parti: ogni transport è un package separato, quindi compili solo quelli che ti servono.
 
 | Package | Contenuto | Richiede |
 |---|---|---|
 | `vmRedisClient4D` | Client, pool, Pub/Sub, protocollo, registro dei transport | `rtl` |
 | `vmRedisClient4D.Transport.Synapse` | Transport `synapse` + le unit di Synapse che usa | `vmRedisClient4D` |
+| `vmRedisClient4D.Transport.Rtl` | Transport `rtl` | `vmRedisClient4D` |
+| `vmRedisClient4D.Transport.Indy` | Transport `indy`, senza SSL/TLS | `vmRedisClient4D`, `IndySystem`, `IndyCore` |
+| `vmRedisClient4D.Transport.Indy.TaurusTLS` | SSL/TLS per `indy` | `vmRedisClient4D.Transport.Indy`, `TaurusTLS_RT` e i package di Indy |
 | `vmRedisClient4D.Transport.Grijjy` | Transport `grijjy` + le unit di GrijjyFoundation che usa (solo Windows) | `vmRedisClient4D` |
 
 1. Apri `packages\vmRedisClient4D.groupproj` nell'IDE. I package non richiedono di configurare il Library Path: le loro unit sono referenziate con percorsi relativi.
 2. Scegli la piattaforma (Win32 o Win64) e la configurazione (Debug o Release), poi esegui **Build All**. Non c'è niente da *installare*, perché i package sono solo runtime.
+   Se TaurusTLS non è installato, `vmRedisClient4D.Transport.Indy.TaurusTLS` non compila: rimuovilo dal gruppo o compila gli altri package uno per uno.
 3. Aggiungi le unit compilate al **Library Path** (*Tools > Options > Language > Delphi > Library*), per ogni piattaforma che usi:
    ```
    vmRedisClient4D\packages\$(Platform)\Release
@@ -245,8 +252,11 @@ Dalla v2.1 il transport layer è completamente disaccoppiato dal client Redis. T
 ```
 IvmRedisDataReader          ← lettura grezza (usata da TvmRedisProtocolParser)
   └── IvmRedisTransport     ← interfaccia unificata per tutti i transport
-        ├── TvmRedisNativeTransport   (Synapse, provider 'synapse')
-        └── TvmRedisGrijjyTransport   (GrijjyFoundation, provider 'grijjy')
+        └── TvmRedisBufferedTransport     ← classe base comune: buffer, handshake, pipeline, errori
+              ├── TvmRedisSynapseTransport   (Synapse, provider 'synapse')
+              ├── TvmRedisRtlTransport       (System.Net.Socket, provider 'rtl')
+              ├── TvmRedisIndyTransport      (Indy, provider 'indy')
+              └── TvmRedisGrijjyTransport    (GrijjyFoundation, provider 'grijjy')
 ```
 
 `IvmRedisSynapseTransport` è mantenuto come alias di compatibilità — il codice esistente che lo usa non necessita modifiche.
@@ -271,6 +281,8 @@ IvmRedisTransport = interface(IvmRedisDataReader)
   procedure Connect;
   procedure Disconnect;
   function  IsConnected: Boolean;
+  // Aspetta dati per aTimeoutMs; la scadenza non è un errore
+  function WaitForData(aTimeoutMs: Integer): Boolean;
 
   // Invio dati grezzi
   procedure Send(const aData: TBytes);
@@ -330,9 +342,62 @@ lClient := TvmRedisClient.New(lConfig, nil, 'synapse');  // esplicito
 ```
 
 Caratteristiche:
-- SSL/TLS tramite OpenSSL (richiede `libssl-3-x64.dll` / `libcrypto-3-x64.dll`)
+- SSL/TLS tramite OpenSSL 3 (richiede `libssl-3-x64.dll` / `libcrypto-3-x64.dll`)
 - mTLS con certificato client
-- Retry automatico su connessione e autenticazione
+- Retry automatico della connessione; una password rifiutata dal server non viene ritentata
+
+---
+
+### Provider RTL (nessuna dipendenza)
+
+**Unit:** `vmRedis.Transport.Rtl`
+**Provider ID:** `'rtl'`
+**Piattaforme:** Windows, Linux
+
+Usa solo `System.Net.Socket`, incluso in Delphi: non servono librerie esterne né DLL. È adatto allo sviluppo, alle connessioni locali e alle reti interne.
+
+```delphi
+uses vmRedis.Transport.Rtl;  // auto-registrazione al caricamento
+
+lClient := TvmRedisClient.New(lConfig, nil, 'rtl');
+```
+
+Limiti:
+- Niente SSL/TLS: con `UseSSL = True` viene sollevata `EvmRedisConfigException`
+- Solo IPv4
+
+---
+
+### Provider Indy
+
+**Unit:** `vmRedis.Transport.Indy`, più `vmRedis.Transport.Indy.TaurusTLS` per SSL/TLS
+**Provider ID:** `'indy'`
+**Piattaforme:** Windows (provato); Indy supporta anche le altre piattaforme di Delphi
+
+Usa Indy 10, incluso in Delphi. Senza SSL/TLS non serve altro:
+
+```delphi
+uses vmRedis.Transport.Indy;  // auto-registrazione al caricamento
+
+lClient := TvmRedisClient.New(lConfig, nil, 'indy');
+```
+
+**SSL con Indy:** installa [TaurusTLS](https://github.com/JPeterMugaas/TaurusTLS) e aggiungi anche la seconda unit, che si registra da sola. Senza, `UseSSL = True` solleva `EvmRedisConfigException`.
+
+```delphi
+uses
+  vmRedis.Transport.Indy,
+  vmRedis.Transport.Indy.TaurusTLS;
+
+lConfig := TvmRedisConnectionConfig.WithSSL('redis.example.com', 6380, 'user', 'pass', True);
+lClient := TvmRedisClient.New(lConfig, nil, 'indy');
+```
+
+- TLS 1.2 minimo, SNI, mTLS con certificato client
+- Con `ValidateSSLCertificate = True` verifica il nome host e la catena, usando le CA di sistema
+- Richiede le DLL di OpenSSL 3 accanto all'eseguibile o nel `PATH`
+
+> ⚠️ Il supporto SSL/TLS di `indy` è nuovo nella 3.0 e non è ancora stato provato con un server reale.
 
 ---
 
@@ -340,19 +405,28 @@ Caratteristiche:
 
 **Unit:** `vmRedis.Transport.Grijjy`
 **Provider ID:** `'grijjy'`
-**Piattaforme:** Windows, Linux, macOS, iOS, Android
+**Piattaforme:** Windows, Linux
 
-Transport ad alte prestazioni basato su [GrijjyFoundation](https://github.com/grijjy/GrijjyFoundation). Usa I/O asincrono event-based (`TgoClientSocketManager`) e SSL/TLS nativo senza dipendenze aggiuntive da OpenSSL.
+Transport ad alte prestazioni basato su [GrijjyFoundation](https://github.com/grijjy/GrijjyFoundation). Usa I/O asincrono event-based (`TgoClientSocketManager`). L'SSL/TLS si basa su OpenSSL 1.0.x, caricato da librerie esterne.
+
+> ⚠️ **Le librerie OpenSSL 1.0.x servono sempre, anche senza SSL/TLS.** GrijjyFoundation le carica all'avvio del programma, appena la unit è linkata, anche se poi usi un altro transport:
+> - **Windows:** `ssleay32.dll` e `libeay32.dll` accanto all'eseguibile, della stessa architettura (32 o 64 bit);
+> - **Linux:** `libssl.so.1.0.0` e `libcrypto.so.1.0.0`.
+>
+> Se mancano il programma non parte: in un'applicazione console compare `Runtime error 217`. Le DLL di OpenSSL 1.1 e 3.x hanno nomi diversi e non le sostituiscono. OpenSSL 1.0.2 non è più mantenuto dalla fine del 2019: se non ti serve Grijjy, non includere la unit.
 
 ```delphi
 uses vmRedis.Transport.Grijjy;  // auto-registrazione al caricamento
+
+// Il transport grijjy non verifica il certificato: con True solleva EvmRedisConfigException
+lConfig.ValidateSSLCertificate := False;
 
 lClient := TvmRedisClient.New(lConfig, nil, 'grijjy');
 lClient.Connect;
 ```
 
 Caratteristiche:
-- SSL/TLS nativo cross-platform (GrijjyFoundation / BoringSSL)
+- SSL/TLS tramite OpenSSL 1.0.x: al massimo TLS 1.2, e il certificato del server **non viene verificato** (con `ValidateSSLCertificate = True` viene sollevata `EvmRedisConfigException`)
 - mTLS con certificato client (`FSocket.Certificate`, `FSocket.Password`)
 - I/O asincrono non bloccante — sincronizzato via `TEvent` per compatibilità con il protocollo sincrono
 - Buffer di ricezione thread-safe protetto da `TCriticalSection`
@@ -388,20 +462,24 @@ lClient.Connect;
 
 ### Scegliere il Transport
 
-| Criterio | Synapse | Grijjy |
-|---|---|---|
-| **Piattaforme** | Windows | Windows, Linux, macOS, iOS, Android |
-| **SSL/TLS** | OpenSSL (DLL esterna) | Nativo (BoringSSL incluso) |
-| **Modello I/O** | Sincrono bloccante | Asincrono event-based |
-| **Performance** | Alta | Molto alta |
-| **Dipendenze** | Synapse + OpenSSL DLL | GrijjyFoundation |
-| **Default** | ✅ Sì | No (include la unit) |
+| Criterio | Synapse | RTL | Indy | Grijjy |
+|---|---|---|---|---|
+| **Piattaforme** | Windows | Windows, Linux | Windows (provato) | Windows, Linux |
+| **SSL/TLS** | OpenSSL 3.x | No | OpenSSL 3.x, con TaurusTLS | OpenSSL 1.0.x, senza verifica del certificato |
+| **Modello I/O** | Sincrono | Sincrono | Sincrono | Asincrono event-based |
+| **Dipendenze** | Synapse (inclusa) | Nessuna | Nessuna; TaurusTLS per SSL/TLS | GrijjyFoundation (inclusa) |
+| **DLL esterne** | Solo per SSL/TLS | Nessuna | Solo per SSL/TLS | **Sempre** |
+| **Default** | ✅ Sì | No (include la unit) | No (include la unit) | No (include la unit) |
+
+> **SSL/TLS con Synapse:** negozia TLS 1.2 o 1.3, invia SNI e verifica il nome host. Con `ValidateSSLCertificate = True` serve `CACertificatePath`, il file PEM delle CA fidate: Synapse non usa lo store di sistema.
+
+> **Timeout:** con tutti i transport inclusi, se una risposta non arriva entro `ReadTimeout` la connessione viene chiusa, così una risposta in ritardo non può essere letta come risposta del comando successivo. Per riprendere si chiama di nuovo `Connect`; il pool scarta da solo la connessione.
 
 ---
 
 ### Implementare un Transport Personalizzato
 
-Per creare un nuovo transport è sufficiente implementare `IvmRedisTransport` e registrarlo:
+Per creare un nuovo transport deriva da `TvmRedisBufferedTransport`, che implementa già tutto `IvmRedisTransport`, scrivi le quattro primitive di I/O e registralo:
 
 ```delphi
 unit MyRedis.Transport.Custom;
@@ -409,28 +487,24 @@ unit MyRedis.Transport.Custom;
 interface
 
 uses
-  vmRedis.Transport.Intf, vmRedis.Connection.Config, vmRedis.Types;
+  System.SysUtils,
+  vmRedis.Transport.Intf, vmRedis.Transport.Base,
+  vmRedis.Connection.Config, vmRedis.Types;
 
 type
-  TMyCustomTransport = class(TInterfacedObject, IvmRedisTransport)
-  private
+  TMyCustomTransport = class(TvmRedisBufferedTransport)
+  strict private
     // ... campi privati ...
-  public
-    { IvmRedisTransport }
-    procedure Connect;
-    procedure Disconnect;
-    function  IsConnected: Boolean;
-    procedure Send(const aData: TBytes);
-    procedure SendCommand(const aParts: array of string);
-    procedure PipelineCommand(const aParts: array of string);
-    function  FlushPipeline: TBytes;
-    function  IsPipelining: Boolean;
-    { IvmRedisDataReader }
-    function ReadLine: string;
-    function ReadBytes(aCount: Integer): TBytes;
-
-    class function New(const aConfig: TvmRedisConnectionConfig;
-      aLogger: IvmRedisLogger): IvmRedisTransport;
+  protected
+    function  TransportName: string; override;
+    // Apre la connessione; solleva un'eccezione se non riesce
+    procedure DoConnect; override;
+    // Chiude il socket, anche se è già chiuso; non solleva eccezioni
+    procedure DoDisconnect; override;
+    // Invia tutti i byte
+    procedure DoSend(const aData: TBytes); override;
+    // Byte letti, 0 se scade il timeout; eccezione se il server ha chiuso
+    function  DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer; override;
   end;
 
 implementation
@@ -443,7 +517,7 @@ initialization
   TvmRedisTransportRegistry.RegisterProvider('mycustom',
     function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
     begin
-      Result := TMyCustomTransport.New(aConfig, aLogger);
+      Result := TMyCustomTransport.Create(aConfig, aLogger);
     end);
 
 end.
@@ -926,7 +1000,7 @@ lConfig.ClientCertificatePassword := 'certpass';
 // Con Synapse (Windows, OpenSSL DLL)
 lClient := TvmRedisClient.New(lConfig, nil, 'synapse');
 
-// Con Grijjy (cross-platform, SSL nativo)
+// Con Grijjy (Windows e Linux, OpenSSL 1.0.x; certificato del server non verificato)
 lClient := TvmRedisClient.New(lConfig, nil, 'grijjy');
 
 lClient.Connect;
@@ -1144,6 +1218,7 @@ TvmRedisThreadHelper.WorkerThread(lPool, ThreadNum, Iterations);
 
 - ✅ Chiama `Pool.Initialize` all'avvio dell'applicazione
 - ✅ Chiama `Pool.Shutdown` alla chiusura per liberare tutte le risorse
+- ✅ Rilascia le connessioni anche dopo `Shutdown`: quelle libere si chiudono subito, quelle in uso al rilascio
 - ✅ Dimensiona `MaxConnections` in base al numero di thread/richieste concorrenti
 - ✅ Usa `IvmRedisLogger` per tracciare rimozioni di connessioni non-healthy
 - ✅ Monitora `WaitingRequests` e `AverageAcquireTimeMs` in produzione
@@ -1262,6 +1337,10 @@ vmRedisClient4D/
 │   ├── vmRedis.Response.pas               # IvmRedisResponse / TvmRedisResponse
 │   ├── vmRedis.Transport.Intf.pas         # IvmRedisTransport / IvmRedisDataReader (NEW v2.1)
 │   ├── vmRedis.Transport.Registry.pas     # TvmRedisTransportRegistry (NEW v2.1)
+│   ├── vmRedis.Transport.Base.pas         # Classe base dei transport
+│   ├── vmRedis.Transport.Rtl.pas          # Transport RTL, senza dipendenze
+│   ├── vmRedis.Transport.Indy.pas         # Transport Indy
+│   ├── vmRedis.Transport.Indy.TaurusTLS.pas # SSL/TLS per Indy con TaurusTLS
 │   ├── vmRedis.Transport.Synapse.pas      # Transport Synapse (Windows)
 │   ├── vmRedis.Transport.Grijjy.pas       # Transport GrijjyFoundation (cross-platform, NEW v2.1)
 │   ├── vmRedis.Logger.Empty.pas           # TvmRedisEmptyLogger (no-op logger)
@@ -1273,6 +1352,7 @@ vmRedisClient4D/
 ├── synapse/
 ├── GrijjyFoundation/
 ├── example/
+│   ├── Example.Transport.pas            # Scelta di transport, -host e -port; Grijjy solo con il simbolo REDIS_GRIJJY
 │   ├── ExampleConsole.dpr
 │   ├── ExamplePooling.dpr               # 8 pattern di pooling e concorrenza
 │   ├── ExamplePubSub.dpr                # 3 pattern Pub/Sub + Event Manager
@@ -1348,6 +1428,7 @@ lConfig.Password                  := 'secret';
 lConfig.Database                  := 2;
 lConfig.UseSSL                    := True;
 lConfig.ValidateSSLCertificate    := True;
+lConfig.CACertificatePath         := 'C:\certs\ca.pem';      // CA fidate; obbligatorio con synapse se ValidateSSLCertificate = True
 lConfig.ClientCertificatePath     := 'C:\certs\client.pem';
 lConfig.ClientCertificatePassword := 'certpass';
 lConfig.ConnectionTimeout         := 10000;
@@ -1356,10 +1437,8 @@ lConfig.WriteTimeout              := 30000;
 lConfig.MaxRetries                := 3;
 lConfig.RetryDelayMs              := 100;
 lConfig.KeepAlive                 := True;
-lConfig.KeepAliveInterval         := 30;
+lConfig.KeepAliveInterval         := 30;      // secondi di silenzio prima della prima sonda (rtl, indy)
 lConfig.ClientName                := 'my-app';
-lConfig.ClusterMode               := True;
-lConfig.ClusterNodes              := 'node1:6379,node2:6379';
 
 lConfig.Validate;  // lancia EvmRedisConfigException se qualcosa è errato
 
@@ -1378,7 +1457,7 @@ WriteLn(lConfig.ToConnectionString);
 
 ### Transport
 - Usa **Synapse** per applicazioni Windows-only: è il default e non richiede configurazione aggiuntiva
-- Usa **Grijjy** per applicazioni cross-platform o quando serve SSL nativo senza DLL esterne
+- Usa **Grijjy** solo se ti serve il suo I/O asincrono o Linux: richiede sempre le librerie OpenSSL 1.0.x, anche senza SSL/TLS, e non verifica il certificato del server
 - Aggiungi al progetto **solo la unit del transport che ti serve**: la registrazione è automatica
 - Verifica che `IvmRedisSynapseTransport` sia trattato come alias di `IvmRedisTransport` — il codice precedente funziona senza modifiche
 
@@ -1424,13 +1503,15 @@ WriteLn(lConfig.ToConnectionString);
 ### Completato in v2.1 ✅
 - [x] **`IvmRedisTransport` unificata** — sostituisce `IvmRedisSynapseTransport` (alias mantenuto per retrocompatibilità)
 - [x] **`TvmRedisTransportRegistry`** — registry globale con auto-registrazione via `initialization`
-- [x] **Transport Grijjy** — `TvmRedisGrijjyTransport` cross-platform con I/O asincrono e SSL nativo
+- [x] **Transport Grijjy** — `TvmRedisGrijjyTransport` per Windows e Linux con I/O asincrono e SSL/TLS (OpenSSL 1.0.x)
 - [x] `TvmRedisClient.New` con parametro `aProvider` opzionale (`'synapse'` default, `'grijjy'` disponibile)
-- [x] Supporto Linux/macOS/iOS/Android tramite provider Grijjy
+- [x] Supporto Linux tramite i provider Grijjy e RTL
 - [x] Stato della sessione su `IvmRedisClient` (`IsInTransaction`, `IsWatching`, `IsPipelineActive`, `CurrentDb`); il pool non riusa più connessioni lasciate con `MULTI`/`WATCH` aperti e offre `ResetOnRelease`
 
 ### v3.0 (in corso)
 - [x] **Unit e tipi rinominati** — prefisso `vmRedis.` sulle unit e `vm` sui tipi pubblici, per convivere con `delphiredisclient` (vedi [Migrazione dalla 2.1](#-migrazione-dalla-21))
+- [x] **Transport RTL e Indy** — senza librerie esterne; SSL/TLS per Indy tramite TaurusTLS
+- [x] **Classe base dei transport** — `TvmRedisBufferedTransport`: dopo un timeout la connessione viene chiusa
 
 ### In Pianificazione
 - [ ] Redis Streams (XADD, XREAD, XGROUP, XACK)

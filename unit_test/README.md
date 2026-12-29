@@ -46,6 +46,7 @@ Complete DUnitX test suite for **vmRedisClient**, a native Redis client written 
 unit_test/
 ├── RedisClientTests.dpr          # Main test suite program
 ├── RedisClientTests.dproj        # Delphi project file
+├── vmRedis.Tests.Config.pas        # Transport e server dei test
 ├── vmRedis.Client.Tests.pas        # Tests for IvmRedisClient (128 tests)
 ├── vmRedis.Pool.Tests.pas          # Tests for the connection pool (26 tests)
 └── vmRedis.PubSub.Tests.pas        # Tests for Pub/Sub (23 tests)
@@ -60,7 +61,7 @@ The project references the Redis client units from the `..\sources\` folder.
 ### From the Delphi IDE
 
 1. Open `RedisClientTests.dpr`
-2. Check which Transport you want to use in the tests — `Synapse` or `Grijjy` — and enable it in the source files.
+2. Per un transport o un server diverso, impostare le variabili `REDIS_TEST_*` (sotto)
 3. **Run > Run Without Debugging** (Ctrl+Shift+F9)
 4. Press ENTER when prompted
 5. Wait for the tests to complete
@@ -75,30 +76,34 @@ dcc32 RedisClientTests.dpr
 RedisClientTests.exe
 
 # Run with specific options
-RedisClientTests.exe -output:console -xml:TestResults.xml
+RedisClientTests.exe -xml:C:\full\path\TestResults.xml
 ```
 
 ### DUnitX Options
 
 ```bash
-# Show help
-RedisClientTests.exe -help
-
-# Run specific fixture
-RedisClientTests.exe -fixture:TvmRedisClientTests
-
-# Run a single test
-RedisClientTests.exe -test:Test_SetGet_SimpleValue
-
-# NUnit XML output
-RedisClientTests.exe -xml:results.xml
-
-# Continue on failure
-RedisClientTests.exe -continue
-
-# Silent mode
-RedisClientTests.exe -silent
+RedisClientTests.exe -h
+RedisClientTests.exe -r:vmRedis.Client.Tests.TvmRedisClientTests
+RedisClientTests.exe -r:vmRedis.Client.Tests.TvmRedisClientTests.Test_SetGet_SimpleValue
+RedisClientTests.exe -xml:C:\full\path\results.xml
+RedisClientTests.exe -b
 ```
+
+In order: help, one fixture, one test, NUnit XML output (the **full path** is required), no license banner.
+
+### Transport and server
+
+Chosen through environment variables, without recompiling (`vmRedis.Tests.Config.pas`):
+
+| Variable | Default | Values |
+|---|---|---|
+| `REDIS_TEST_TRANSPORT` | `synapse` | `synapse`, `rtl`, `indy`, `grijjy` |
+| `REDIS_TEST_HOST` | `localhost` | |
+| `REDIS_TEST_PORT` | `6379` | |
+| `REDIS_TEST_PASSWORD` | | |
+| `REDIS_TEST_DB` | `0` | |
+
+`grijjy` is linked only when compiling with the `REDIS_TEST_GRIJJY` symbol, and needs `ssleay32.dll` and `libeay32.dll` next to the executable.
 
 The runner displays a banner, waits for ENTER to be pressed, runs all tests, and prints a summary. It also generates an NUnit-compatible XML file suitable for CI/CD pipelines (Jenkins, GitLab CI, Azure DevOps).
 

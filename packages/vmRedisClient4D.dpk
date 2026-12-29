@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: vmRedisClient4D
  Unit Name: vmRedisClient4D.dpk
  Copyright (C) 2025-2030 Muzio Valerio
@@ -19,8 +19,11 @@
 
  Info:
   - Package runtime con il nucleo del client Redis (nessuna dipendenza esterna).
+  - Contiene la classe base dei transport (vmRedis.Transport.Base).
   - I transport sono in package separati: vmRedisClient4D.Transport.Synapse,
-    vmRedisClient4D.Transport.Grijjy.
+    vmRedisClient4D.Transport.Grijjy, vmRedisClient4D.Transport.Rtl,
+    vmRedisClient4D.Transport.Indy (TLS facoltativo con
+    vmRedisClient4D.Transport.Indy.TaurusTLS).
 -----------------------------------------------------------------------------}
 
 package vmRedisClient4D;
@@ -66,6 +69,7 @@ contains
   vmRedis.Transport.Intf in '..\sources\vmRedis.Transport.Intf.pas',
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Protocol in '..\sources\vmRedis.Protocol.pas',
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
   vmRedis.PubSub in '..\sources\vmRedis.PubSub.pas',
   vmRedis.Client.Intf in '..\sources\vmRedis.Client.Intf.pas',
   vmRedis.Client in '..\sources\vmRedis.Client.pas',

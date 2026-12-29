@@ -44,6 +44,8 @@
 
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - transport e server da vmRedis.Tests.Config (punti 24, 27);
+   test su timeout, provider e configurazione (punti 4, 37, 38)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client.Tests;
@@ -413,27 +415,36 @@ type
     procedure Test_SessionState_PipelineActive;
     [Test]
     procedure Test_SessionState_Disconnect_ResetsState;
+
+    // Timeout, provider e configurazione (punti 4, 37, 38)
+    [Test]
+    procedure Test_Timeout_ClosesConnection;
+    [Test]
+    procedure Test_Pipeline_Timeout_ClosesConnection;
+    [Test]
+    procedure Test_Provider_NotRegistered_RaisesConfigException;
+    [Test]
+    procedure Test_Config_Invalid_IsRedisException;
+    [Test]
+    procedure Test_Config_ClusterMode_NotSupported;
   end;
 
 implementation
 
 uses
-  System.DateUtils;
+  System.DateUtils,
+  vmRedis.Tests.Config;
 
 { TvmRedisClientTests }
 
 procedure TvmRedisClientTests.Setup;
 begin
-  // NOTA: Assicurarsi che Redis sia in esecuzione su localhost:6379
-  FConfig := TvmRedisConnectionConfig.Localhost(0);
+  // Server e transport: vedi vmRedis.Tests.Config
+  FConfig := TestConfig;
   FConfig.ConnectionTimeout := 5000;
   FConfig.ReadTimeout := 5000;
 
-  // Utilizzo di Grijjy come Transport
-  FClient := TvmRedisClient.New(FConfig, nil, 'grijjy');
-
-  // Utilizzo di Synapse come Transport
-//  FClient := TvmRedisClient.New(FConfig, nil, 'synapse');
+  FClient := TvmRedisClient.New(FConfig, nil, TestTransport);
 
   FClient.Connect;
 
@@ -487,11 +498,7 @@ begin
   lInvalidConfig.MaxRetries        := 1;
   lInvalidConfig.ConnectionTimeout := 1000;
 
-  // Utilizzo di Grijjy come Transport
-  lInvalidClient := TvmRedisClient.New(lInvalidConfig, nil, 'grijjy');
-
-  // Utilizzo di Synapse come Transport
-//  lInvalidClient := TvmRedisClient.New(lInvalidConfig, nil, 'synapse');
+  lInvalidClient := TvmRedisClient.New(lInvalidConfig, nil, TestTransport);
 
   Assert.WillRaise(
     procedure
@@ -2726,6 +2733,110 @@ begin
   // Riconnessione: si torna al db della configurazione (serve anche al TearDown)
   FClient.Connect;
   Assert.AreEqual(0, FClient.CurrentDb, 'Dopo Connect CurrentDb dovrebbe essere il db della configurazione');
+end;
+
+{$ENDREGION}
+
+{$REGION 'Test timeout, provider e configurazione'}
+
+procedure TvmRedisClientTests.Test_Timeout_ClosesConnection;
+begin
+  var lConfig := FConfig;
+  lConfig.ReadTimeout := 500;
+  var lClient := TvmRedisClient.New(lConfig, nil, TestTransport);
+  lClient.Connect;
+
+  // BLPOP su una chiave inesistente: il server tace per 2 secondi
+  Assert.WillRaise(
+    procedure
+    begin
+      lClient.ExecuteCommand(['BLPOP', 'test:timeout:missing', '2']);
+    end,
+    EvmRedisTimeoutException,
+    'La lettura dovrebbe andare in timeout');
+
+  Assert.IsFalse(lClient.IsConnected, 'Dopo un timeout la connessione va chiusa');
+
+  // Il comando successivo non deve leggere la risposta in ritardo
+  Assert.WillRaise(
+    procedure
+    begin
+      lClient.ExecuteCommand(['PING']);
+    end,
+    EvmRedisConnectionException,
+    'Il comando dopo il timeout dovrebbe fallire');
+
+  lClient.Connect;
+  Assert.IsTrue(lClient.Ping, 'Dopo la riconnessione il client dovrebbe funzionare');
+end;
+
+procedure TvmRedisClientTests.Test_Pipeline_Timeout_ClosesConnection;
+begin
+  var lConfig := FConfig;
+  lConfig.ReadTimeout := 500;
+  var lClient := TvmRedisClient.New(lConfig, nil, TestTransport);
+  lClient.Connect;
+
+  lClient.BeginPipeline;
+  lClient.PipelineCommand(['PING']);
+  lClient.PipelineCommand(['BLPOP', 'test:timeout:missing', '2']);
+  lClient.PipelineCommand(['PING']);
+
+  Assert.WillRaise(
+    procedure
+    begin
+      lClient.ExecPipeline;
+    end,
+    EvmRedisTimeoutException,
+    'La pipeline dovrebbe andare in timeout');
+
+  Assert.IsFalse(lClient.IsConnected, 'Dopo una lettura interrotta la connessione va chiusa');
+  Assert.IsFalse(lClient.IsPipelineActive, 'La pipeline non dovrebbe restare attiva');
+end;
+
+procedure TvmRedisClientTests.Test_Provider_NotRegistered_RaisesConfigException;
+begin
+  try
+    TvmRedisClient.New(FConfig, nil, 'inesistente');
+    Assert.Fail('Un provider non registrato dovrebbe sollevare un''eccezione');
+  except
+    on E: EvmRedisException do
+    begin
+      Assert.IsTrue(E is EvmRedisConfigException, 'Tipo inatteso: ' + E.ClassName);
+      Assert.Contains(E.Message, 'inesistente');
+      Assert.Contains(E.Message, 'synapse');
+    end;
+  end;
+end;
+
+procedure TvmRedisClientTests.Test_Config_Invalid_IsRedisException;
+begin
+  var lRaised := False;
+  var lConfig := FConfig;
+  lConfig.Port := 0;
+
+  try
+    lConfig.Validate;
+  except
+    on E: EvmRedisException do
+      lRaised := True;
+  end;
+
+  Assert.IsTrue(lRaised, 'Una configurazione non valida dovrebbe essere una EvmRedisException');
+end;
+
+procedure TvmRedisClientTests.Test_Config_ClusterMode_NotSupported;
+begin
+  var lConfig := FConfig;
+  lConfig.ClusterMode := True;
+  lConfig.ClusterNodes := 'node1:6379,node2:6379';
+
+  Assert.WillRaise(
+    procedure
+    begin
+      lConfig.Validate;
+    end,
+    EvmRedisConfigException);
 end;
 
 {$ENDREGION}

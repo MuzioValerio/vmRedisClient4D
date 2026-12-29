@@ -64,6 +64,7 @@
         <Base>true</Base>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base)'!=''">
+        <DCC_UnitSearchPath>..\sources;..\synapse;..\GrijjyFoundation;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <DCC_E>false</DCC_E>
         <DCC_F>false</DCC_F>
         <DCC_K>false</DCC_K>
@@ -160,11 +161,14 @@
         <DCCReference Include="..\sources\vmRedis.Protocol.pas"/>
         <DCCReference Include="..\sources\vmRedis.PubSub.pas"/>
         <DCCReference Include="..\sources\vmRedis.Response.pas"/>
-        <DCCReference Include="..\sources\vmRedis.Transport.Grijjy.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Intf.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Registry.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Synapse.pas"/>
         <DCCReference Include="..\sources\vmRedis.Types.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Base.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Rtl.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Indy.pas"/>
+        <DCCReference Include="Example.Transport.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

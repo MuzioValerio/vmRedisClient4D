@@ -118,6 +118,7 @@
         <DCCReference Include="..\sources\vmRedis.Transport.Intf.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Registry.pas"/>
         <DCCReference Include="..\sources\vmRedis.Protocol.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Base.pas"/>
         <DCCReference Include="..\sources\vmRedis.PubSub.pas"/>
         <DCCReference Include="..\sources\vmRedis.Client.Intf.pas"/>
         <DCCReference Include="..\sources\vmRedis.Client.pas"/>

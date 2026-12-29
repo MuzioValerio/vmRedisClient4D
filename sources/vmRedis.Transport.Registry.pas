@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: vmRedisClient
  Unit Name: vmRedis.Transport.Registry
  Copyright (C) 2025-2026 Muzio Valerio
@@ -35,6 +35,8 @@
      var Transport := TvmRedisTransportRegistry.Acquire('synapse', Config, Logger);
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - Acquire solleva EvmRedisConfigException ed elenca i
+   provider registrati (#38)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Transport.Registry;
@@ -53,6 +55,7 @@ type
     class var FProviders: TDictionary<string, TvmTransportActivator>;
     class constructor Create;
     class destructor Destroy;
+    class function RegisteredProviders: string;
   public
     class procedure RegisterProvider(const aID: string; const aActivator: TvmTransportActivator);
     class function Acquire(const aID: string; const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger = nil): IvmRedisTransport;
@@ -75,6 +78,16 @@ begin
   FreeAndNil(FProviders);
 end;
 
+class function TvmRedisTransportRegistry.RegisteredProviders: string;
+begin
+  if FProviders.Count = 0 then
+    Exit('nessuno');
+
+  var lNames := FProviders.Keys.ToArray;
+  TArray.Sort<string>(lNames);
+  Result := string.Join(', ', lNames);
+end;
+
 class procedure TvmRedisTransportRegistry.RegisterProvider(const aID: string; const aActivator: TvmTransportActivator);
 begin
   FProviders.AddOrSetValue(aID.ToLower, aActivator);
@@ -91,7 +104,10 @@ begin
     lEffectiveLogger := TvmRedisEmptyLogger.New;
 
   if not FProviders.TryGetValue(aID.ToLower, lActivator) then
-    raise Exception.CreateFmt('Provider di trasporto "%s" non registrato.', [aID]);
+    raise EvmRedisConfigException.CreateFmt(
+      'Provider di trasporto "%s" non registrato. Provider disponibili: %s. ' +
+      'Aggiungere la unit del transport (vmRedis.Transport.*) alla uses del progetto.',
+      [aID, RegisteredProviders]);
 
   Result := lActivator(aConfig, lEffectiveLogger);
 end;

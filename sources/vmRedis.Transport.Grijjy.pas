@@ -18,11 +18,12 @@
  limitations under the License.
 
  Info:
-   Transport Redis basato su GrijjyFoundation (TgoClientSocketManager) per 
-   supporto cross-platform Windows, Linux, macOS, iOS, Android.
+   Transport Redis basato su GrijjyFoundation (TgoClientSocketManager) per
+   Windows e Linux.
    
    Features:
-   - Supporto SSL/TLS nativo cross-platform
+   - SSL/TLS con OpenSSL 1.0.x, senza verifica del certificato del server:
+     con UseSSL serve ValidateSSLCertificate = False
    - Alta performance con I/O asincrono (event-based)
    - Supporto completo Redis (AUTH, SELECT, PIPELINE, ecc.)
    - Auto-registrazione nel Registry con ID = 'grijjy'
@@ -36,6 +37,10 @@
      var Transport := TvmRedisTransportRegistry.Acquire('grijjy', Config, Logger);
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - deriva da TvmRedisBufferedTransport (#20): lettura
+   con buffer indicizzato invece di uno spostamento per ogni byte (#14).
+   UseSSL con ValidateSSLCertificate = True solleva EvmRedisConfigException,
+   perché GrijjyFoundation non verifica il certificato (#9)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Transport.Grijjy;
@@ -43,621 +48,286 @@ unit vmRedis.Transport.Grijjy;
 interface
 
 uses
-  System.SysUtils, 
+  System.SysUtils,
   System.Classes,
   System.SyncObjs,
-  System.DateUtils,
+  System.Diagnostics,
   System.IOUtils,
-  {$IFDEF MSWINDOWS}
-  Grijjy.SocketPool.Win
-  {$ELSE}
-  Grijjy.SocketPool.Linux
-  {$ENDIF}
-  ,Grijjy.OpenSSL,
+{$IFDEF MSWINDOWS}
+  Grijjy.SocketPool.Win,
+{$ELSE}
+  Grijjy.SocketPool.Linux,
+{$ENDIF}
+  Grijjy.OpenSSL,
   vmRedis.Types,
-  vmRedis.Protocol,
   vmRedis.Transport.Intf,
+  vmRedis.Transport.Base,
   vmRedis.Transport.Registry,
   vmRedis.Connection.Config;
 
+const
+  GRIJJY_PROVIDER = 'grijjy';
+
 type
-  TvmRedisGrijjyTransport = class(TInterfacedObject, IvmRedisTransport)
+  TvmRedisGrijjyTransport = class(TvmRedisBufferedTransport)
   strict private
     FSocket: TgoSocketConnection;
     FManager: TgoClientSocketManager;
-    FConfig: TvmRedisConnectionConfig;
-    FConnected: Boolean;
-    FLogger: IvmRedisLogger;
 
-    // Pipeline buffer
-    FPipelineBuffer: TMemoryStream;
-    FPipelineCount: Integer;
-    FPipelining: Boolean;
-
-    // Buffer per lettura asincrona
-    FReadBuffer: TBytes;
-    FReadEvent: TEvent;
-    FReadLock: TCriticalSection;
+    // Byte arrivati dai thread di I/O di Grijjy e non ancora letti:
+    // FIncoming[FIncomingPos .. FIncomingEnd - 1]. Protetti da FIncomingLock
+    FIncoming: TBytes;
+    FIncomingPos: Integer;
+    FIncomingEnd: Integer;
+    FDisconnected: Boolean;
+    FIncomingLock: TCriticalSection;
+    FIncomingEvent: TEvent;
 
     procedure SetupSSL;
-    procedure InternalConnect;
-    procedure AuthenticateWithRetry;
-    procedure SetClientName;
-    procedure Log(const aMessage: string; aIsError: Boolean = False);
-    
-    { Event handlers Grijjy }
-    procedure OnSocketConnected;
+    procedure ResetIncoming;
+    function  TakeIncoming(var aBuffer: TBytes; aOffset, aCount: Integer): Integer;
+
+    { Eventi di Grijjy, chiamati dai suoi thread di I/O }
     procedure OnSocketDisconnected;
     procedure OnSocketRecv(const aBuffer: Pointer; const aSize: Integer);
-
-    function  ReadRawLine: string;
-    function  ReadByteFromBuffer: Byte;
-  private
-    constructor Create(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger); reintroduce;
-
-    { IvmRedisTransport }
-    procedure Connect;
-    procedure Disconnect;
-    function  IsConnected: Boolean;
-    procedure Send(const aData: TBytes);
-    procedure SendCommand(const aParts: array of string);
-    procedure PipelineCommand(const aParts: array of string);
-    function  FlushPipeline: TBytes;
-    function  IsPipelining: Boolean;
-
-    { IvmRedisDataReader }
-    function ReadLine: string;
-    function ReadBytes(aCount: Integer): TBytes;
+  protected
+    function  TransportName: string; override;
+    procedure DoConnect; override;
+    procedure DoDisconnect; override;
+    procedure DoSend(const aData: TBytes); override;
+    function  DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer; override;
+    function  SocketAlive: Boolean; override;
   public
+    constructor Create(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger);
     destructor Destroy; override;
-    class function New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger): IvmRedisTransport;
+
+    class function New(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger = nil): IvmRedisTransport;
   end;
 
 implementation
 
-uses
-  vmRedis.Logger.Empty;
-
 { TvmRedisGrijjyTransport }
 
-class function TvmRedisGrijjyTransport.New(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger): IvmRedisTransport;
+class function TvmRedisGrijjyTransport.New(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport;
 begin
   Result := TvmRedisGrijjyTransport.Create(aConfig, aLogger);
 end;
 
-constructor TvmRedisGrijjyTransport.Create(const aConfig: TvmRedisConnectionConfig; aLogger: IvmRedisLogger);
+constructor TvmRedisGrijjyTransport.Create(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger);
 begin
-  inherited Create;
-  aConfig.Validate;
+  if aConfig.UseSSL and aConfig.ValidateSSLCertificate then
+    raise EvmRedisConfigException.Create(
+      'Il transport "grijjy" non verifica il certificato del server: ' +
+      'impostare ValidateSSLCertificate = False, oppure usare "synapse" o ' +
+      '"indy" con vmRedis.Transport.Indy.TaurusTLS');
 
-  FConfig := aConfig;
-  FLogger := aLogger;
-  FSocket := nil;
+  inherited Create(aConfig, aLogger);
+
+  FIncomingLock := TCriticalSection.Create;
+  FIncomingEvent := TEvent.Create(nil, False, False, '');
   FManager := TgoClientSocketManager.Create;
-  FConnected := False;
-
-  FPipelining := False;
-  FPipelineCount := 0;
-  FPipelineBuffer := TMemoryStream.Create;
-
-  SetLength(FReadBuffer, 0);
-  FReadEvent := TEvent.Create(nil, False, False, '');
-  FReadLock := TCriticalSection.Create;
-
-  Log('Transport Grijjy creato per ' + FConfig.Host + ':' + IntToStr(FConfig.Port));
 end;
 
 destructor TvmRedisGrijjyTransport.Destroy;
 begin
-  Disconnect;
-  FPipelineBuffer.Free;
-  FReadEvent.Free;
-  FReadLock.Free;
-  FManager.Free;
+  // inherited chiama Disconnect, che usa ancora socket, lock ed evento
   inherited;
+  FManager.Free;
+  FIncomingEvent.Free;
+  FIncomingLock.Free;
 end;
 
-procedure TvmRedisGrijjyTransport.Log(const aMessage: string; aIsError: Boolean);
+function TvmRedisGrijjyTransport.TransportName: string;
 begin
-  if aIsError then
-    FLogger.LogError(aMessage)
-  else
-    FLogger.LogInfo(aMessage);
+  Result := GRIJJY_PROVIDER;
 end;
 
-procedure TvmRedisGrijjyTransport.SetupSSL;
+function TvmRedisGrijjyTransport.SocketAlive: Boolean;
 begin
-  if not FConfig.UseSSL then
-    Exit;
+  Result := Assigned(FSocket) and (FSocket.State = TgoConnectionState.Connected);
+end;
 
+// ---------------------------------------------------------------------------
+// Dati in arrivo
+// ---------------------------------------------------------------------------
+
+procedure TvmRedisGrijjyTransport.ResetIncoming;
+begin
+  FIncomingLock.Enter;
   try
-    if FSocket = nil then
-      raise EvmRedisConnectionException.Create('Socket non inizializzato per SSL');
-
-    FSocket.SSL := True;
-
-    if FConfig.ClientCertificatePath.Trim <> '' then
-    begin
-      var lCertBytes := TFile.ReadAllBytes(FConfig.ClientCertificatePath);
-      FSocket.Certificate := lCertBytes;
-      
-      if FConfig.ClientCertificatePassword.Trim <> '' then
-        FSocket.Password := FConfig.ClientCertificatePassword.Trim;
-      
-      Log('SSL configurato con certificato client: ' + FConfig.ClientCertificatePath);
-    end;
-
-    Log('SSL configurato correttamente (TLS nativo GrijjyFoundation)');
-  except
-    on E: Exception do
-    begin
-      Log('Errore configurazione SSL: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Impossibile configurare SSL: ' + E.Message);
-    end;
+    FIncomingPos := 0;
+    FIncomingEnd := 0;
+    FDisconnected := False;
+  finally
+    FIncomingLock.Leave;
   end;
-end;
 
-procedure TvmRedisGrijjyTransport.OnSocketConnected;
-begin
-  Log('Socket Grijjy connesso');
+  FIncomingEvent.ResetEvent;
 end;
 
 procedure TvmRedisGrijjyTransport.OnSocketDisconnected;
 begin
-  FConnected := False;
-  Log('Socket Grijjy disconnesso');
-  FReadEvent.SetEvent;
+  FIncomingLock.Enter;
+  try
+    FDisconnected := True;
+  finally
+    FIncomingLock.Leave;
+  end;
+
+  FIncomingEvent.SetEvent;
 end;
 
 procedure TvmRedisGrijjyTransport.OnSocketRecv(const aBuffer: Pointer; const aSize: Integer);
-var
-  lCurrentSize: Integer;
-  lNewSize: Integer;
 begin
   if aSize <= 0 then
     Exit;
 
-  FReadLock.Enter;
+  FIncomingLock.Enter;
   try
-    lCurrentSize := Length(FReadBuffer);
-    lNewSize := lCurrentSize + aSize;
-    SetLength(FReadBuffer, lNewSize);
-    Move(aBuffer^, FReadBuffer[lCurrentSize], aSize);
+    if FIncomingEnd + aSize > Length(FIncoming) then
+    begin
+      // Sposta in testa i byte non letti, poi allarga solo se non basta
+      var lPending := FIncomingEnd - FIncomingPos;
+      if (lPending > 0) and (FIncomingPos > 0) then
+        Move(FIncoming[FIncomingPos], FIncoming[0], lPending);
+
+      FIncomingPos := 0;
+      FIncomingEnd := lPending;
+
+      if lPending + aSize > Length(FIncoming) then
+        SetLength(FIncoming, (lPending + aSize) * 2);
+    end;
+
+    Move(aBuffer^, FIncoming[FIncomingEnd], aSize);
+    Inc(FIncomingEnd, aSize);
   finally
-    FReadLock.Leave;
+    FIncomingLock.Leave;
   end;
 
-  FReadEvent.SetEvent;
+  FIncomingEvent.SetEvent;
 end;
 
-procedure TvmRedisGrijjyTransport.InternalConnect;
+function TvmRedisGrijjyTransport.TakeIncoming(var aBuffer: TBytes; aOffset, aCount: Integer): Integer;
 begin
+  FIncomingLock.Enter;
   try
-    FSocket := FManager.Request(FConfig.Host, FConfig.Port);
+    Result := FIncomingEnd - FIncomingPos;
+    if Result > aCount then
+      Result := aCount;
 
-    if FSocket = nil then
-      raise EvmRedisConnectionException.Create('Impossibile ottenere socket dal manager');
-
-    FSocket.OnConnected := OnSocketConnected;
-    FSocket.OnDisconnected := OnSocketDisconnected;
-    FSocket.OnRecv := OnSocketRecv;
-    if FConfig.UseSSL then
-      SetupSSL;
-
-    if not FSocket.Connect then
-      raise EvmRedisConnectionException.Create('Errore connessione socket Grijjy');
-
-    var lStart := Now;
-    var lTimeoutSeconds := FConfig.ConnectionTimeout / 1000;
-    while (FSocket.State <> TgoConnectionState.Connected) and (SecondsBetween(Now, lStart) < lTimeoutSeconds) do
-      Sleep(10);
-
-    if FSocket.State <> TgoConnectionState.Connected then
-      raise EvmRedisConnectionException.Create('Timeout connessione Redis');
-
-    Log('Connesso a Redis: ' + FConfig.Host + ':' + IntToStr(FConfig.Port));
-  except
-    on E: Exception do
+    if Result > 0 then
     begin
-      if Assigned(FSocket) then
-        FManager.Release(FSocket);
-      FSocket := nil;
-      raise;
-    end;
-  end;
-end;
+      Move(FIncoming[FIncomingPos], aBuffer[aOffset], Result);
+      Inc(FIncomingPos, Result);
 
-procedure TvmRedisGrijjyTransport.AuthenticateWithRetry;
-var
-  lRawResp: string;
-  lRetries: Integer;
-  lAuthenticated: Boolean;
-begin
-  lAuthenticated := False;
-  lRetries := 0;
-
-  if (FConfig.Username.Trim <> '') or (FConfig.Password.Trim <> '') then
-  begin
-    while (not lAuthenticated) and (lRetries <= FConfig.MaxRetries) do
-    begin
-      try
-        if FConfig.Username.Trim <> '' then
-          SendCommand(['AUTH', FConfig.Username.Trim, FConfig.Password.Trim])
-        else
-          SendCommand(['AUTH', FConfig.Password.Trim]);
-
-        lRawResp := ReadRawLine;
-
-        if lRawResp.StartsWith('+') then
-        begin
-          lAuthenticated := True;
-          Log('Autenticazione completata con successo');
-        end
-        else if lRawResp.StartsWith('-') then
-          raise EvmRedisConnectionException.Create('Autenticazione rifiutata dal server: ' + lRawResp.Substring(1))
-        else
-          raise EvmRedisConnectionException.Create('Risposta autenticazione inattesa: ' + lRawResp);
-      except
-        on E: EvmRedisConnectionException do
-          raise;
-        on E: Exception do
-        begin
-          Inc(lRetries);
-          if lRetries > FConfig.MaxRetries then
-          begin
-            Log('Autenticazione fallita dopo ' + IntToStr(lRetries) + ' tentativi', True);
-            raise EvmRedisConnectionException.Create('Autenticazione fallita: ' + E.Message);
-          end;
-          Sleep(FConfig.RetryDelayMs * lRetries);
-        end;
-      end;
-    end;
-  end;
-
-  if FConfig.Database <> 0 then
-  begin
-    SendCommand(['SELECT', IntToStr(FConfig.Database)]);
-    var lResp := ReadRawLine;
-    if not lResp.StartsWith('+') then
-      raise EvmRedisConnectionException.Create('Selezione database ' + IntToStr(FConfig.Database) + ' fallita: ' + lResp);
-    Log('Database ' + IntToStr(FConfig.Database) + ' selezionato');
-  end;
-end;
-
-procedure TvmRedisGrijjyTransport.SetClientName;
-begin
-  if FConfig.ClientName.Trim = '' then 
-    Exit;
-    
-  try
-    SendCommand(['CLIENT', 'SETNAME', FConfig.ClientName.Trim]);
-    var lResp := ReadRawLine;
-    if lResp.StartsWith('+') then
-      Log('Client name impostato: ' + FConfig.ClientName)
-    else
-      Log('Impossibile impostare client name: ' + lResp, True);
-  except
-    on E: Exception do
-      Log('Errore CLIENT SETNAME: ' + E.Message, True);
-  end;
-end;
-
-procedure TvmRedisGrijjyTransport.Connect;
-var
-  lConnected: Boolean;
-  lRetries: Integer;
-begin
-  if FConnected then
-    Exit;
-
-  lConnected := False;
-  lRetries := 0;
-
-  while (not lConnected) and (lRetries <= FConfig.MaxRetries) do
-  begin
-    try
-      InternalConnect;
-      AuthenticateWithRetry;
-      SetClientName;
-      FConnected := True;
-      lConnected := True;
-      Log('Connessione Redis stabilita con successo');
-    except
-      on E: Exception do
+      if FIncomingPos = FIncomingEnd then
       begin
-        Inc(lRetries);
-        if Assigned(FSocket) then
-        begin
-          FSocket.Disconnect;
-          FManager.Release(FSocket);
-          FSocket := nil;
-        end;
-        FConnected := False;
-
-        if lRetries > FConfig.MaxRetries then
-        begin
-          Log('Connessione fallita dopo ' + IntToStr(lRetries) + ' tentativi', True);
-          raise EvmRedisConnectionException.CreateFmt(
-            'Impossibile connettersi a Redis dopo %d tentativi. Errore: %s',
-            [lRetries, E.Message]);
-        end;
-
-        Log('Tentativo ' + IntToStr(lRetries) + ' fallito, riprovo...', True);
-        Sleep(FConfig.RetryDelayMs * lRetries);
+        FIncomingPos := 0;
+        FIncomingEnd := 0;
       end;
-    end;
+    end
+    else if FDisconnected then
+      raise EvmRedisConnectionException.Create('Connessione chiusa dal server');
+  finally
+    FIncomingLock.Leave;
   end;
 end;
 
-procedure TvmRedisGrijjyTransport.Disconnect;
-begin
-  if Assigned(FSocket) and (FSocket.State <> TgoConnectionState.Disconnected) then
-  begin
-    try
-      SendCommand(['QUIT']);
-      ReadRawLine;  // consuma +OK
-      Log('Inviato comando QUIT');
-    except
-      on E: Exception do
-        Log('Errore durante QUIT: ' + E.Message, True);
-    end;
-    
-    try
-      FSocket.Disconnect;
-      Log('Disconnesso da Redis');
-    except
-      on E: Exception do
-        Log('Errore chiusura connessione: ' + E.Message, True);
-    end;
-  end;
+// ---------------------------------------------------------------------------
+// Primitive del transport
+// ---------------------------------------------------------------------------
 
-  if Assigned(FSocket) then
+procedure TvmRedisGrijjyTransport.SetupSSL;
+begin
+  FSocket.SSL := True;
+
+  if FConfig.ClientCertificatePath.Trim <> '' then
   begin
+    FSocket.Certificate := TFile.ReadAllBytes(FConfig.ClientCertificatePath.Trim);
+
+    if FConfig.ClientCertificatePassword.Trim <> '' then
+      FSocket.Password := FConfig.ClientCertificatePassword.Trim;
+  end;
+end;
+
+procedure TvmRedisGrijjyTransport.DoConnect;
+begin
+  DoDisconnect;
+  ResetIncoming;
+
+  FSocket := FManager.Request(FConfig.Host, FConfig.Port);
+  if FSocket = nil then
+    raise EvmRedisConnectionException.Create('Impossibile ottenere un socket dal manager');
+
+  FSocket.OnDisconnected := OnSocketDisconnected;
+  FSocket.OnRecv := OnSocketRecv;
+
+  if FConfig.UseSSL then
+    SetupSSL;
+
+  if not FSocket.Connect then
+    raise EvmRedisConnectionException.Create('Errore connessione socket Grijjy');
+
+  // Grijjy non segnala una connessione rifiutata: si aspetta fino al timeout
+  var lWatch := TStopwatch.StartNew;
+  while (FSocket.State <> TgoConnectionState.Connected) and
+        ((FConfig.ConnectionTimeout = 0) or (lWatch.ElapsedMilliseconds < FConfig.ConnectionTimeout)) do
+    Sleep(1);
+
+  if FSocket.State <> TgoConnectionState.Connected then
+    raise EvmRedisConnectionException.Create('Timeout connessione');
+end;
+
+procedure TvmRedisGrijjyTransport.DoDisconnect;
+begin
+  if not Assigned(FSocket) then
+    Exit;
+
+  try
+    // Release disconnette e disattiva gli eventi; l'oggetto lo libera poi
+    // il manager, quando Grijjy non lo usa più
+    FSocket.Disconnect;
     FManager.Release(FSocket);
-    FSocket := nil;
-  end;
-
-  FConnected := False;
-  FPipelining := False;
-  FPipelineCount := 0;
-  FPipelineBuffer.Clear;
-  SetLength(FReadBuffer, 0);
-  FReadEvent.ResetEvent;
-end;
-
-function TvmRedisGrijjyTransport.IsConnected: Boolean;
-begin
-  Result := FConnected and Assigned(FSocket) and (FSocket.State = TgoConnectionState.Connected);
-end;
-
-procedure TvmRedisGrijjyTransport.Send(const aData: TBytes);
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  try
-    if not FSocket.Send(aData) then
-      raise EvmRedisConnectionException.Create('Errore invio dati al socket');
   except
     on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore invio dati: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore invio comando: ' + E.Message);
-    end;
+      Log('errore chiusura socket: ' + E.Message, True);
   end;
+
+  FSocket := nil;
 end;
 
-procedure TvmRedisGrijjyTransport.SendCommand(const aParts: array of string);
+procedure TvmRedisGrijjyTransport.DoSend(const aData: TBytes);
 begin
-  var lCmdStr := '';
-  for var I := Low(aParts) to High(aParts) do
+  if not FSocket.Send(aData) then
+    raise EvmRedisConnectionException.Create('Errore invio dati al socket');
+end;
+
+function TvmRedisGrijjyTransport.DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer;
+var
+  lWait: Cardinal;
+begin
+  var lWatch := TStopwatch.StartNew;
+
+  while True do
   begin
-    if I > Low(aParts) then 
-      lCmdStr := lCmdStr + ' ';
-    if (I > Low(aParts)) and (UpperCase(aParts[0]) = 'AUTH') then
-      lCmdStr := lCmdStr + '***'
+    Result := TakeIncoming(aBuffer, aOffset, aCount);
+    if Result > 0 then
+      Exit;
+
+    if aTimeoutMs < 0 then
+      lWait := INFINITE
     else
-      lCmdStr := lCmdStr + aParts[I];
-  end;
-  FLogger.LogCommand(lCmdStr);
-
-  Send(TvmRedisCommandSerializer.Serialize(aParts));
-end;
-
-procedure TvmRedisGrijjyTransport.PipelineCommand(const aParts: array of string);
-var
-  lData: TBytes;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  lData := TvmRedisCommandSerializer.Serialize(aParts);
-  FPipelineBuffer.Write(lData[0], Length(lData));
-  Inc(FPipelineCount);
-  FPipelining := True;
-
-  FLogger.LogDebug(Format('Pipeline buffer: %d comandi accodati', [FPipelineCount]));
-end;
-
-function TvmRedisGrijjyTransport.FlushPipeline: TBytes;
-var
-  lCount: Integer;
-begin
-  if FPipelineCount = 0 then
-  begin
-    SetLength(Result, 0);
-    Exit;
-  end;
-
-  lCount := FPipelineCount;
-  SetLength(Result, FPipelineBuffer.Size);
-  FPipelineBuffer.Position := 0;
-  FPipelineBuffer.ReadBuffer(Result[0], FPipelineBuffer.Size);
-
-  Send(Result);
-
-  FPipelineBuffer.Clear;
-  FPipelineCount := 0;
-  FPipelining := False;
-
-  FLogger.LogDebug(Format('Pipeline flushed: %d comandi inviati', [lCount]));
-end;
-
-function TvmRedisGrijjyTransport.IsPipelining: Boolean;
-begin
-  Result := FPipelining;
-end;
-
-function TvmRedisGrijjyTransport.ReadByteFromBuffer: Byte;
-begin
-  while True do
-  begin
-    FReadLock.Enter;
-    try
-      if Length(FReadBuffer) > 0 then
-      begin
-        Result := FReadBuffer[0];
-        if Length(FReadBuffer) > 1 then
-          Move(FReadBuffer[1], FReadBuffer[0], Length(FReadBuffer) - 1);
-        SetLength(FReadBuffer, Length(FReadBuffer) - 1);
-        Exit;
-      end;
-    finally
-      FReadLock.Leave;
-    end;
-
-    FReadEvent.ResetEvent;
-
-    FReadLock.Enter;
-    try
-      if Length(FReadBuffer) > 0 then
-        Continue;
-    finally
-      FReadLock.Leave;
-    end;
-
-    if FReadEvent.WaitFor(FConfig.ReadTimeout) = wrTimeout then
-      raise EvmRedisTimeoutException.Create('Timeout lettura dati dal server Redis');
-
-    if not FConnected then
-      raise EvmRedisConnectionException.Create('Connessione chiusa dal server durante lettura');
-  end;
-end;
-
-function TvmRedisGrijjyTransport.ReadRawLine: string;
-var
-  lLine: TBytes;
-  lCount: Integer;
-  lByte: Byte;
-  lPrevByte: Byte;
-begin
-  SetLength(lLine, 0);
-  lCount := 0;
-  lPrevByte := 0;
-
-  while True do
-  begin
-    lByte := ReadByteFromBuffer;
-
-    if lCount >= Length(lLine) then
-      SetLength(lLine, Length(lLine) + 256);
-
-    lLine[lCount] := lByte;
-    Inc(lCount);
-
-    if (lPrevByte = 13) and (lByte = 10) then
     begin
-      Dec(lCount, 2);
-      Break;
+      var lRemaining := aTimeoutMs - lWatch.ElapsedMilliseconds;
+      if lRemaining <= 0 then
+        Exit(0);
+
+      lWait := Cardinal(lRemaining);
     end;
 
-    lPrevByte := lByte;
-  end;
-
-  SetLength(lLine, lCount);
-  Result := TEncoding.UTF8.GetString(lLine);
-end;
-
-function TvmRedisGrijjyTransport.ReadLine: string;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  try
-    Result := ReadRawLine;
-    FLogger.LogResponse(Result);
-  except
-    on E: EvmRedisTimeoutException do
-    begin
-      Log('Timeout lettura risposta', True);
-      FConnected := False;
-      raise;
-    end;
-    on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore lettura risposta: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore lettura risposta: ' + E.Message);
-    end;
-  end;
-end;
-
-function TvmRedisGrijjyTransport.ReadBytes(aCount: Integer): TBytes;
-var
-  lRead: Integer;
-begin
-  if not IsConnected then
-    raise EvmRedisConnectionException.Create('Non connesso al server Redis');
-
-  try
-    SetLength(Result, aCount);
-    lRead := 0;
-
-    while lRead < aCount do
-    begin
-      FReadLock.Enter;
-      try
-        var lAvailable := Length(FReadBuffer);
-        var lChunk := aCount - lRead;
-
-        if lChunk > lAvailable then
-          lChunk := lAvailable;
-
-        if lChunk > 0 then
-        begin
-          Move(FReadBuffer[0], Result[lRead], lChunk);
-          if lChunk < Length(FReadBuffer) then
-            Move(FReadBuffer[lChunk], FReadBuffer[0], Length(FReadBuffer) - lChunk);
-          SetLength(FReadBuffer, Length(FReadBuffer) - lChunk);
-          Inc(lRead, lChunk);
-        end;
-      finally
-        FReadLock.Leave;
-      end;
-
-      if lRead < aCount then
-      begin
-        if FReadEvent.WaitFor(FConfig.ReadTimeout) = wrTimeout then
-          raise EvmRedisTimeoutException.Create('Timeout lettura dati dal server Redis');
-        FReadEvent.ResetEvent;
-      end;
-    end;
-
-    SetLength(Result, lRead);
-  except
-    on E: EvmRedisTimeoutException do
-    begin
-      Log('Timeout lettura bytes', True);
-      FConnected := False;
-      raise;
-    end;
-    on E: Exception do
-    begin
-      FConnected := False;
-      Log('Errore lettura bytes: ' + E.Message, True);
-      raise EvmRedisConnectionException.Create('Errore lettura dati: ' + E.Message);
-    end;
+    // L'evento può essere rimasto segnalato da dati già letti: in quel caso
+    // il giro successivo non trova niente e torna ad aspettare
+    FIncomingEvent.WaitFor(lWait);
   end;
 end;
 
@@ -666,7 +336,7 @@ end;
 // ---------------------------------------------------------------------------
 
 initialization
-  TvmRedisTransportRegistry.RegisterProvider('grijjy',
+  TvmRedisTransportRegistry.RegisterProvider(GRIJJY_PROVIDER,
     function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
     begin
       Result := TvmRedisGrijjyTransport.New(aConfig, aLogger);

@@ -142,6 +142,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
+        <DCCReference Include="vmRedis.Tests.Config.pas"/>
         <DCCReference Include="vmRedis.Client.Tests.pas"/>
         <DCCReference Include="vmRedis.Pool.Tests.pas"/>
         <DCCReference Include="vmRedis.PubSub.Tests.pas"/>
@@ -154,7 +155,9 @@
         <DCCReference Include="..\sources\vmRedis.Protocol.pas"/>
         <DCCReference Include="..\sources\vmRedis.PubSub.pas"/>
         <DCCReference Include="..\sources\vmRedis.Response.pas"/>
-        <DCCReference Include="..\sources\vmRedis.Transport.Grijjy.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Base.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Rtl.pas"/>
+        <DCCReference Include="..\sources\vmRedis.Transport.Indy.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Intf.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Registry.pas"/>
         <DCCReference Include="..\sources\vmRedis.Transport.Synapse.pas"/>

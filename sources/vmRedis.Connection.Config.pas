@@ -48,6 +48,11 @@
     /// </summary>
 
     /// <summary>
+    /// CACertificatePath: file PEM con i certificati delle CA fidate (opzionale)
+    /// Il transport synapse lo richiede quando ValidateSSLCertificate = True
+    /// </summary>
+
+    /// <summary>
     /// Percorso al certificato client per mTLS (opzionale)
     /// Supportato da Redis 6+ per autenticazione tramite certificato
     /// </summary>
@@ -59,6 +64,8 @@
  History:
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - ClusterMode = True solleva EvmRedisConfigException (#37);
+   nuovo campo CACertificatePath (#9)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Connection.Config;
@@ -78,6 +85,7 @@ type
     Database: Integer;
     UseSSL: Boolean;
     ValidateSSLCertificate: Boolean;
+    CACertificatePath: string;
     ClientCertificatePath: string;
     ClientCertificatePassword: string;
     ConnectionTimeout: Integer;
@@ -126,6 +134,7 @@ begin
   Dest.Database := 0;
   Dest.UseSSL := False;
   Dest.ValidateSSLCertificate := True;
+  Dest.CACertificatePath := '';
   Dest.ClientCertificatePath := '';
   Dest.ClientCertificatePassword := '';
   Dest.ConnectionTimeout := DEFAULT_CONNECTION_TIMEOUT;
@@ -156,6 +165,7 @@ begin
   Dest.Database := Src.Database;
   Dest.UseSSL := Src.UseSSL;
   Dest.ValidateSSLCertificate := Src.ValidateSSLCertificate;
+  Dest.CACertificatePath := Src.CACertificatePath;
   Dest.ClientCertificatePath := Src.ClientCertificatePath;
   Dest.ClientCertificatePassword := Src.ClientCertificatePassword;
   Dest.ConnectionTimeout := Src.ConnectionTimeout;
@@ -237,8 +247,16 @@ begin
       raise EvmRedisConfigException.Create('Certificato client non trovato: ' + ClientCertificatePath.Trim);
   end;
 
-  if ClusterMode and (ClusterNodes.Trim.IsEmpty) then
-    raise EvmRedisConfigException.Create('ClusterNodes deve essere specificato in modalità cluster');
+  if UseSSL and (CACertificatePath.Trim <> '') then
+  begin
+    if not TFile.Exists(CACertificatePath.Trim) then
+      raise EvmRedisConfigException.Create('Certificato CA non trovato: ' + CACertificatePath.Trim);
+  end;
+
+  // Senza questo controllo il client si collegherebbe a un solo nodo, e i
+  // comandi sulle chiavi degli altri nodi fallirebbero con -MOVED (#37)
+  if ClusterMode then
+    raise EvmRedisConfigException.Create('Modalità cluster non ancora supportata: ClusterMode deve essere False');
 end;
 
 function TvmRedisConnectionConfig.ToConnectionString: string;

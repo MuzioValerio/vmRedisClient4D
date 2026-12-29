@@ -1,4 +1,4 @@
-{-----------------------------------------------------------------------------
+﻿{-----------------------------------------------------------------------------
  Project: vmRedisClient
  Unit Name: vmRedis.PubSub.Tests
  Copyright (C) 2025-2030 Muzio Valerio
@@ -31,6 +31,8 @@
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
  - Updated:   13/11/2026 - Test_Client_CreatePubSub_UsesClientProvider (punto 8),
    Test_Publisher_PubSubNumSub_DuplicateChannels (punto 10)
+ - Updated:   29/12/2026 - transport e server da vmRedis.Tests.Config (punti 24, 27);
+   test di ascolto oltre ReadTimeout (punto 5) e di Disconnect durante l'ascolto
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub.Tests;
@@ -143,25 +145,30 @@ type
     procedure Test_Validation_EmptyChannel;
     [Test]
     procedure Test_Validation_EmptyPattern;
+
+    // Ascolto oltre ReadTimeout e chiusura (punti 5, 19)
+    [Test]
+    procedure Test_Listener_SurvivesReadTimeout;
+    [Test]
+    procedure Test_Listener_DisconnectWhileListening;
   end;
 
 implementation
+
+uses
+  System.Diagnostics,
+  vmRedis.Tests.Config;
 
 { TvmRedisPubSubTests }
 
 procedure TvmRedisPubSubTests.Setup;
 begin
-  FConfig := TvmRedisConnectionConfig.Localhost(0);
+  FConfig := TestConfig;
   FConfig.ConnectionTimeout := 5000;
   FConfig.ReadTimeout := 5000;
 
-// Utilizzo di Grijjy come Transport
-  FPublisher := TvmRedisPubSubPublisher.Create(FConfig, nil, 'grijjy');
-  FSubscriber := TvmRedisPubSubClient.Create(FConfig, nil, 'grijjy');
-
-  // Utilizzo Synapse come Transport
-//  FPublisher := TvmRedisPubSubPublisher.Create(FConfig, nil, 'synapse');
-//  FSubscriber := TvmRedisPubSubClient.Create(FConfig, nil, 'synapse');
+  FPublisher := TvmRedisPubSubPublisher.Create(FConfig, nil, TestTransport);
+  FSubscriber := TvmRedisPubSubClient.Create(FConfig, nil, TestTransport);
 
   FReceivedMessages := TList<TvmRedisPubSubMessage>.Create;
   FSystemMessages := TList<TvmRedisPubSubMessage>.Create;
@@ -170,7 +177,7 @@ end;
 
 procedure TvmRedisPubSubTests.TearDown;
 begin
-  // Prima unsubscribe (listener ancora attivo pu� leggere le conferme)
+  // Prima unsubscribe (listener ancora attivo può leggere le conferme)
   if Assigned(FSubscriber) and FSubscriber.IsConnected then
   begin
     FSubscriber.Unsubscribe([]);
@@ -925,21 +932,21 @@ end;
 
 procedure TvmRedisPubSubTests.Test_Client_CreatePubSub_UsesClientProvider;
 const
-  SPY_PROVIDER = 'spy-grijjy';
+  SPY_PROVIDER = 'spy-transport';
 var
   lAcquireCount: Integer;
   lClient: IvmRedisClient;
   lPub: IvmRedisPubSubPublisher;
   lSub: IvmRedisPubSubClient;
 begin
-  // Provider "spia": conta le richieste e delega a grijjy. Se publisher e
+  // Provider "spia": conta le richieste e delega a quello dei test. Se publisher e
   // subscriber non usano il provider del client, il contatore resta a 1.
   lAcquireCount := 0;
   TvmRedisTransportRegistry.RegisterProvider(SPY_PROVIDER,
     function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
     begin
       Inc(lAcquireCount);
-      Result := TvmRedisTransportRegistry.Acquire('grijjy', aConfig, aLogger);
+      Result := TvmRedisTransportRegistry.Acquire(TestTransport, aConfig, aLogger);
     end);
 
   lClient := TvmRedisClient.New(FConfig, nil, SPY_PROVIDER);
@@ -994,6 +1001,80 @@ begin
     EvmRedisValidationException,
     'Dovrebbe sollevare eccezione per pattern vuoto'
   );
+end;
+
+{$ENDREGION}
+
+{$REGION 'Test ascolto oltre ReadTimeout'}
+
+procedure TvmRedisPubSubTests.Test_Listener_SurvivesReadTimeout;
+var
+  lReceived: TEvent;
+begin
+  var lConfig := FConfig;
+  lConfig.ReadTimeout := 500;
+
+  var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(lConfig, nil, TestTransport);
+  FPublisher.Connect;
+  lSub.Connect;
+
+  lReceived := TEvent.Create(nil, True, False, '');
+  try
+    lSub.Subscribe(['test:silence'],
+      procedure(const aMessage: TvmRedisPubSubMessage)
+      begin
+        if aMessage.MessageType = rmtMessage then
+          lReceived.SetEvent;
+      end);
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+
+      // Silenzio per tre volte ReadTimeout
+      Sleep(1500);
+      Assert.IsTrue(lSub.IsListening, 'L''ascolto non dovrebbe terminare per il silenzio');
+
+      FPublisher.Publish('test:silence', 'ancora qui');
+      Assert.IsTrue(lReceived.WaitFor(3000) = wrSignaled, 'Il messaggio dopo il silenzio dovrebbe arrivare');
+    finally
+      lSub.StopListening;
+      lThread.WaitFor;
+      lThread.Free;
+    end;
+  finally
+    lSub.Disconnect;
+    lReceived.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Listener_DisconnectWhileListening;
+begin
+  for var I := 1 to 5 do
+  begin
+    var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(FConfig, nil, TestTransport);
+    lSub.Connect;
+    lSub.Subscribe(['test:disconnect'],
+      procedure(const aMessage: TvmRedisPubSubMessage)
+      begin
+      end);
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      Sleep(100);
+
+      var lWatch := TStopwatch.StartNew;
+      lSub.Disconnect;
+      lThread.WaitFor;
+
+      Assert.IsTrue(lThread.FatalException = nil, 'Il listener non dovrebbe terminare con un errore');
+      Assert.IsFalse(lSub.IsListening);
+      Assert.IsTrue(lWatch.ElapsedMilliseconds < 2000, 'La chiusura dovrebbe essere rapida');
+    finally
+      lThread.Free;
+    end;
+  end;
 end;
 
 {$ENDREGION}

@@ -22,11 +22,12 @@
   - Copre client, pool e pub/sub con tutte le nuove API 2026.
 
   PREREQUISITI:
-   - Redis Server >= 7.0 in esecuzione su localhost:6379
-   - Nessuna password (o configurare TvmRedisConnectionConfig nei test)
+   - Redis Server >= 7.0 (default localhost:6379, senza password)
+   - Per un altro server o transport: variabili d'ambiente REDIS_TEST_*
+     (vedi vmRedis.Tests.Config)
    - DUnitX installato nel search path
    - Synapse installato nel search path
-   - GrijjyFoundation installato nel search path
+   - GrijjyFoundation nel search path, solo con il simbolo REDIS_TEST_GRIJJY
 
  Purpose:
  History:
@@ -52,6 +53,7 @@ uses
   DUnitX.Loggers.Xml.NUnit,
   {$ENDIF }
   DUnitX.TestFramework,
+  vmRedis.Tests.Config in 'vmRedis.Tests.Config.pas',
   vmRedis.Client.Tests in 'vmRedis.Client.Tests.pas',
   vmRedis.Pool.Tests in 'vmRedis.Pool.Tests.pas',
   vmRedis.PubSub.Tests in 'vmRedis.PubSub.Tests.pas',
@@ -64,7 +66,9 @@ uses
   vmRedis.Protocol in '..\sources\vmRedis.Protocol.pas',
   vmRedis.PubSub in '..\sources\vmRedis.PubSub.pas',
   vmRedis.Response in '..\sources\vmRedis.Response.pas',
-  vmRedis.Transport.Grijjy in '..\sources\vmRedis.Transport.Grijjy.pas',
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas',
+  vmRedis.Transport.Indy in '..\sources\vmRedis.Transport.Indy.pas',
   vmRedis.Transport.Intf in '..\sources\vmRedis.Transport.Intf.pas',
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Transport.Synapse in '..\sources\vmRedis.Transport.Synapse.pas',
@@ -89,8 +93,10 @@ begin
   WriteLn('╚════════════════════════════════════════════════════════╝');
   WriteLn('');
   WriteLn('PREREQUISITI:');
-  WriteLn('  - Redis Server >= 7.0 su localhost:6379');
-  WriteLn('  - Nessuna password configurata');
+  WriteLn('  - Redis Server >= 7.0');
+  WriteLn('  - Transport e server: variabili REDIS_TEST_* (vedi vmRedis.Tests.Config)');
+  WriteLn('');
+  WriteLn('IN USO: ', TestTarget);
   WriteLn('');
   WriteLn('SUITE INCLUSE:');
   WriteLn('  [1] vmRedis.Client.Tests  - Comandi base, stringhe, liste, set,');

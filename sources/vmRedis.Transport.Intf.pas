@@ -26,6 +26,7 @@
    IvmRedisDataReader è mantenuto per retrocompatibilità col TvmRedisProtocolParser.
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - WaitForData (#5)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Transport.Intf;
@@ -51,6 +52,11 @@ type
     procedure Connect;
     procedure Disconnect;
     function IsConnected: Boolean;
+
+    // Aspetta dati dal server per al massimo aTimeoutMs millisecondi.
+    // La scadenza non è un errore: restituisce False e la connessione resta
+    // aperta. La usa il listener Pub/Sub (#5)
+    function WaitForData(aTimeoutMs: Integer): Boolean;
 
     // Invio dati grezzi
     procedure Send(const aData: TBytes);

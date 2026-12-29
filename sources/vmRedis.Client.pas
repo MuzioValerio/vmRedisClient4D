@@ -33,6 +33,8 @@
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
  - Updated:   13/11/2026 - CreatePublisher e CreateSubscriber usano il provider del client (#8)
+ - Updated:   29/12/2026 - ExecPipeline: se la lettura delle risposte fallisce
+   la connessione viene chiusa (#4)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Client;
@@ -1699,8 +1701,15 @@ begin
     raise EvmRedisPipelineException.Create('Pipeline non attiva');
   var lCount := FPipelineCmdCount;
   try
-    FTransport.FlushPipeline;
-    Result := FParser.ParseMultiple(lCount);
+    try
+      FTransport.FlushPipeline;
+      Result := FParser.ParseMultiple(lCount);
+    except
+      // Lettura interrotta a metà: le risposte rimaste sul socket verrebbero
+      // lette come risposte dei comandi successivi (#4)
+      Disconnect;
+      raise;
+    end;
   finally
     FPipelineActive   := False;
     FPipelineCmdCount := 0;

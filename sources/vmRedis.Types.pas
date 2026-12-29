@@ -25,6 +25,7 @@
   - Updated: 2026 - Aggiornamento completo per Redis 8.x
  - Updated:   12/11/2026 - v3.0: unit rinominata da Redis.* a vmRedis.* e prefisso vm
    su tutti i tipi pubblici, per convivere con delphiredisclient (punto 28)
+ - Updated:   29/12/2026 - EvmRedisConfigException deriva da EvmRedisException (#38)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Types;
@@ -43,7 +44,7 @@ type
   EvmRedisProtocolException = class(EvmRedisException);
   EvmRedisCommandException = class(EvmRedisException);
   EvmRedisValidationException = class(EvmRedisException);
-  EvmRedisConfigException = class(Exception);
+  EvmRedisConfigException = class(EvmRedisException);
   EvmRedisPipelineException = class(EvmRedisException);
   EvmRedisTimeoutException = class(EvmRedisConnectionException);
 

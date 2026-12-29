@@ -47,7 +47,10 @@ uses
   vmRedis.Transport.Registry in '..\sources\vmRedis.Transport.Registry.pas',
   vmRedis.Transport.Synapse in '..\sources\vmRedis.Transport.Synapse.pas',
   vmRedis.Types in '..\sources\vmRedis.Types.pas',
-  vmRedis.Transport.Grijjy in '..\sources\vmRedis.Transport.Grijjy.pas';
+  vmRedis.Transport.Base in '..\sources\vmRedis.Transport.Base.pas',
+  vmRedis.Transport.Rtl in '..\sources\vmRedis.Transport.Rtl.pas',
+  vmRedis.Transport.Indy in '..\sources\vmRedis.Transport.Indy.pas',
+  Example.Transport in 'Example.Transport.pas';
 
 // ----------------------------------------------------------------------------
 // ESEMPIO 1: Setup base del lPoolConfig
@@ -65,15 +68,13 @@ begin
   lPoolConfig.AcquireTimeout := 5000;
 
   // Configura Redis
-  lRedisConfig.Host := 'localhost';
-  lRedisConfig.Port := 6379;
+  // Host e porta scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
   // Crea pool
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
-
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  // Transport scelto all'avvio (vedi Example.Transport)
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -94,11 +95,11 @@ var
 begin
   WriteLn('=== Esempio 2: Acquire/Release Manuale ===');
 
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -130,11 +131,11 @@ var
 begin
   WriteLn('=== Esempio 3: Con Helper ===');
 
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -183,11 +184,11 @@ var
 begin
   WriteLn('=== Esempio 4: Con Record (Auto-release) ===');
 
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -221,20 +222,42 @@ var
   lRedisConfig: TvmRedisConnectionConfig;
   Threads: array[1..5] of TThread;
   I: Integer;
-  lThreadNum: Integer;
   Worker: TWorkerProc;
+
+  // Il numero del thread passa come parametro: una variabile del ciclo
+  // catturata dal metodo anonimo sarebbe la stessa per tutti i thread
+  function CreateWorkerThread(const aThreadNum: Integer): TThread;
+  begin
+    Result := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        Worker(aThreadNum);
+      end
+    );
+    Result.FreeOnTerminate := False;
+  end;
+
 begin
   WriteLn('=== Esempio 5: Operazioni Concorrenti ===');
 
-  // Pool con più connessioni per gestire concorrenza
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  // Pool con più connessioni per gestire concorrenza
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
+    // Azzera i contatori rimasti da un'esecuzione precedente
+    TvmRedisPoolHelper.Execute(lPool,
+      procedure(aClient: IvmRedisClient)
+      begin
+        for var J := 1 to 5 do
+          aClient.Del([Format('thread:%d:counter', [J])]);
+      end
+    );
+
     WriteLn('Avvio 5 thread...');
 
     Worker := procedure(aThreadNum: Integer)
@@ -246,7 +269,7 @@ begin
                   TvmRedisPoolHelper.Execute(lPool,
                     procedure(aClient: IvmRedisClient)
                     begin
-                      aClient.Incr(Format('thread:%d;counter', [aThreadNum]));
+                      aClient.Incr(Format('thread:%d:counter', [aThreadNum]));
                       Sleep(Random(100));
                     end
                   );
@@ -256,20 +279,11 @@ begin
     // Avvia 5 thread
     for I := 1 to 5 do
     begin
-      begin
-        lThreadNum := I;
-        Threads[I] := TThread.CreateAnonymousThread(
-          procedure
-          begin
-            Worker(lThreadNum);
-          end
-        );
-        Threads[I].FreeOnTerminate := False;
-        Threads[I].Start;
-      end;
+      Threads[I] := CreateWorkerThread(I);
+      Threads[I].Start;
     end;
 
-    // Attendo il completamento di tuti i Thread
+    // Attendo il completamento di tutti i Thread
     for var J := 1 to 5 do
     begin
       Threads[J].WaitFor;
@@ -307,11 +321,11 @@ var
 begin
   WriteLn('=== Esempio 6: Monitoraggio ===');
 
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -352,11 +366,11 @@ var
 begin
   WriteLn('=== Esempio 7: Gestione Errori ===');
 
-  // Usa il Transport Grijjy per la connessione
-//  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  var lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
   try
@@ -444,15 +458,24 @@ begin
   lPoolConfig.MaxConnections := 10;
   lPoolConfig.AcquireTimeout := 5000;
 
-  // Usa il Transport Grijjy per la connessione
-//  lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'grijjy');
+  // Host, porta e transport scelti all'avvio (vedi Example.Transport)
+  lRedisConfig.Host := ExampleHost;
+  lRedisConfig.Port := ExamplePort;
 
-  // Usa il Transport Synapse per la connessione
-  lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, 'synapse');
+  lPool := TvmRedisConnectionPool.New(lPoolConfig, lRedisConfig, nil, ExampleTransport);
 
   lPool.Initialize;
 
   try
+    // Azzera i contatori rimasti da un'esecuzione precedente
+    TvmRedisPoolHelper.Execute(lPool,
+      procedure(aClient: IvmRedisClient)
+      begin
+        for var J := 1 to 5 do
+          aClient.Del([Format('thread:%d:counter', [J])]);
+      end
+    );
+
     WriteLn('Avvio 5 task concorrenti...');
 
     // Crea e avvia i task
@@ -521,6 +544,8 @@ begin
 end;
 
 begin
+  SelectExampleTransport;
+
   try
     Randomize;
 
