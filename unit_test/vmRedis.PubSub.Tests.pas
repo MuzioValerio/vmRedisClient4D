@@ -35,6 +35,8 @@
    test di ascolto oltre ReadTimeout (punto 5) e di Disconnect durante l'ascolto
  - Updated:   29/12/2026 - la suite compila anche in Win64; un'asserzione fallita con il
    listener attivo non blocca più la suite
+ - Updated:   29/12/2026 - callback per canale, riconnessione, comandi durante l'ascolto,
+   arresto del listener (#19)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.PubSub.Tests;
@@ -68,6 +70,13 @@ type
     FMessageLock: TCriticalSection;
 
     procedure OnMessageReceived(const aMessage: TvmRedisPubSubMessage);
+
+    // Subscriber con un nome client riconoscibile, per poterlo disconnettere dal server
+    function  NewNamedSubscriber(out aName: string): IvmRedisPubSubClient;
+    procedure KillClient(const aName: string);
+    // Callback che aggiunge "etichetta=payload" a aList per ogni messaggio
+    function  Recorder(aList: TStrings; const aTag: string): TvmRedisMessageCallback;
+    procedure CheckEventually(const aCondition: TFunc<Boolean>; const aMessage: string);
   public
     [Setup]
     procedure Setup;
@@ -153,13 +162,117 @@ type
     procedure Test_Listener_SurvivesReadTimeout;
     [Test]
     procedure Test_Listener_DisconnectWhileListening;
+
+    // Punto 19
+    [Test]
+    procedure Test_PerSubscription_EachCallbackGetsItsMessages;
+    [Test]
+    procedure Test_PerSubscription_ResubscribeReplacesOnlyThatCallback;
+    [Test]
+    procedure Test_Unsubscribe_ConfirmationReachesCallback;
+    [Test]
+    procedure Test_WhileListening_SubscribeAndUnsubscribe;
+    [Test]
+    procedure Test_WhileListening_ConcurrentCommands;
+    [Test]
+    procedure Test_Lost_ConnectRestoresSubscriptions;
+    [Test]
+    procedure Test_Disconnect_ForgetsSubscriptions;
+    [Test]
+    procedure Test_AutoReconnect_RestoresSubscriptions;
+    [Test]
+    procedure Test_AutoReconnect_SubscribeWhileOffline;
+    [Test]
+    procedure Test_AutoReconnect_StopWhileOffline;
+    [Test]
+    procedure Test_Thread_FreeStopsListener;
+    [Test]
+    procedure Test_Thread_StopBeforeListeningStarts;
   end;
 
 implementation
 
 uses
   System.Diagnostics,
+  vmRedis.Transport.Base,
   vmRedis.Tests.Config;
+
+const
+  OFFLINE = 'offline';
+
+var
+  gOffline: Boolean;
+  gSentCommands: TStringList;   // comandi ricevuti dal transport finto
+  gSentLock: TCriticalSection;
+
+type
+  // Transport senza server: gOffline = True simula la rete assente
+  TOfflineTransport = class(TvmRedisBufferedTransport)
+  protected
+    function  TransportName: string; override;
+    procedure DoConnect; override;
+    procedure DoDisconnect; override;
+    procedure DoSend(const aData: TBytes); override;
+    function  DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer; override;
+  end;
+
+function TOfflineTransport.TransportName: string;
+begin
+  Result := OFFLINE;
+end;
+
+procedure TOfflineTransport.DoConnect;
+begin
+  if gOffline then
+    raise Exception.Create('rete assente');
+end;
+
+procedure TOfflineTransport.DoDisconnect;
+begin
+  // Niente da chiudere
+end;
+
+procedure TOfflineTransport.DoSend(const aData: TBytes);
+begin
+  if gOffline then
+    raise Exception.Create('rete assente');
+
+  gSentLock.Enter;
+  try
+    gSentCommands.Add(TEncoding.UTF8.GetString(aData).Replace(#13#10, ' '));
+  finally
+    gSentLock.Leave;
+  end;
+end;
+
+function TOfflineTransport.DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer;
+begin
+  if gOffline then
+    raise Exception.Create('rete assente');
+
+  Sleep(10);
+  Result := 0;
+end;
+
+// Quante volte il transport finto ha ricevuto un comando che contiene aText
+function SentCount(const aText: string): Integer;
+begin
+  Result := 0;
+
+  gSentLock.Enter;
+  try
+    for var lCommand in gSentCommands do
+      if lCommand.Contains(aText) then
+        Inc(Result);
+  finally
+    gSentLock.Leave;
+  end;
+end;
+
+function UniqueName(const aPrefix: string): string;
+begin
+  Result := aPrefix + ':' + TGUID.NewGuid.ToString.Trim(['{', '}']);
+end;
 
 { TvmRedisPubSubTests }
 
@@ -1086,5 +1199,521 @@ begin
 end;
 
 {$ENDREGION}
+
+{$REGION 'Test Sottoscrizioni e Riconnessione (punto 19)'}
+
+function TvmRedisPubSubTests.NewNamedSubscriber(out aName: string): IvmRedisPubSubClient;
+begin
+  aName := UniqueName('test-pubsub');
+
+  var lConfig := FConfig;
+  lConfig.ClientName := aName;
+
+  Result := TvmRedisPubSubClient.Create(lConfig, nil, TestTransport);
+  Result.Connect;
+end;
+
+procedure TvmRedisPubSubTests.KillClient(const aName: string);
+begin
+  var lAdmin := TvmRedisClient.New(FConfig, nil, TestTransport);
+  lAdmin.Connect;
+
+  for var lLine in lAdmin.ExecuteCommand(['CLIENT', 'LIST']).AsString.Split([#10]) do
+    if lLine.Contains('name=' + aName + ' ') then
+    begin
+      // La riga comincia con "id=<numero> "
+      lAdmin.ExecuteCommand(['CLIENT', 'KILL', 'ID', lLine.Substring(3, lLine.IndexOf(' ') - 3)]);
+      Exit;
+    end;
+
+  Assert.Fail('Client non trovato: ' + aName);
+end;
+
+function TvmRedisPubSubTests.Recorder(aList: TStrings; const aTag: string): TvmRedisMessageCallback;
+begin
+  Result :=
+    procedure(const aMessage: TvmRedisPubSubMessage)
+    begin
+      FMessageLock.Enter;
+      try
+        case aMessage.MessageType of
+          rmtMessage, rmtPMessage:         aList.Add(aTag + '=' + aMessage.Payload);
+          rmtUnsubscribe, rmtPUnsubscribe: aList.Add(aTag + ' annullato');
+        end;
+      finally
+        FMessageLock.Leave;
+      end;
+    end;
+end;
+
+procedure TvmRedisPubSubTests.CheckEventually(const aCondition: TFunc<Boolean>; const aMessage: string);
+begin
+  var lWatch := TStopwatch.StartNew;
+
+  while lWatch.ElapsedMilliseconds < 5000 do
+  begin
+    FMessageLock.Enter;
+    try
+      if aCondition() then
+        Exit;
+    finally
+      FMessageLock.Leave;
+    end;
+
+    Sleep(20);
+  end;
+
+  Assert.Fail(aMessage);
+end;
+
+procedure TvmRedisPubSubTests.Test_PerSubscription_EachCallbackGetsItsMessages;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  try
+    FPublisher.Connect;
+    var lSub := NewNamedSubscriber(lName);
+    lSub.Subscribe([lBase + ':a'], Recorder(lList, 'A'));
+    lSub.Subscribe([lBase + ':b'], Recorder(lList, 'B'));
+    lSub.PSubscribe([lBase + ':*'], Recorder(lList, 'P'));
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase + ':pronto', 'x') = 1 end, 'Pattern non attivo');
+
+      FPublisher.Publish(lBase + ':a', '1');
+      FPublisher.Publish(lBase + ':b', '2');
+
+      CheckEventually(
+        function: Boolean
+        begin
+          Result := (lList.IndexOf('A=1') >= 0) and (lList.IndexOf('B=2') >= 0) and
+                    (lList.IndexOf('P=1') >= 0) and (lList.IndexOf('P=2') >= 0);
+        end, 'Ogni callback dovrebbe ricevere i propri messaggi');
+
+      Assert.AreEqual(-1, lList.IndexOf('A=2'), 'Il callback di a non deve ricevere i messaggi di b');
+      Assert.AreEqual(-1, lList.IndexOf('B=1'), 'Il callback di b non deve ricevere i messaggi di a');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_PerSubscription_ResubscribeReplacesOnlyThatCallback;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  try
+    FPublisher.Connect;
+    var lSub := NewNamedSubscriber(lName);
+    lSub.Subscribe([lBase + ':a', lBase + ':b'], Recorder(lList, 'VECCHIO'));
+    lSub.Subscribe([lBase + ':a'], Recorder(lList, 'NUOVO'));
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase + ':a', '1') = 1 end, 'Canale non attivo');
+      FPublisher.Publish(lBase + ':b', '2');
+
+      CheckEventually(
+        function: Boolean
+        begin
+          Result := (lList.IndexOf('NUOVO=1') >= 0) and (lList.IndexOf('VECCHIO=2') >= 0);
+        end, 'Messaggi non ricevuti');
+      Assert.AreEqual(-1, lList.IndexOf('VECCHIO=1'), 'Il callback di a dovrebbe essere stato sostituito');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Unsubscribe_ConfirmationReachesCallback;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  try
+    var lSub := NewNamedSubscriber(lName);
+    lSub.Subscribe([lBase + ':a'], Recorder(lList, 'A'));
+    lSub.PSubscribe([lBase + ':*'], Recorder(lList, 'P'));
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      lSub.Unsubscribe([]);
+      lSub.PUnsubscribe([lBase + ':*']);
+
+      CheckEventually(
+        function: Boolean
+        begin
+          Result := (lList.IndexOf('A annullato') >= 0) and (lList.IndexOf('P annullato') >= 0);
+        end, 'La conferma dovrebbe arrivare al callback del canale');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_WhileListening_SubscribeAndUnsubscribe;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  try
+    FPublisher.Connect;
+    var lSub := NewNamedSubscriber(lName);
+
+    // Ascolto avviato senza sottoscrizioni: arrivano dopo, da un altro thread
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := lSub.IsListening end, 'Listener non partito');
+
+      lSub.Subscribe([lBase], Recorder(lList, 'A'));
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase, '1') = 1 end, 'Subscribe non inviato');
+
+      lSub.Unsubscribe([lBase]);
+      lSub.Subscribe([lBase], Recorder(lList, 'B'));
+      CheckEventually(
+        function: Boolean
+        begin
+          FPublisher.Publish(lBase, '2');
+          Result := lList.IndexOf('B=2') >= 0;
+        end, 'La nuova sottoscrizione dovrebbe restare attiva dopo la conferma della vecchia');
+
+      lSub.Unsubscribe([lBase]);
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase, '3') = 0 end, 'Unsubscribe non inviato');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_WhileListening_ConcurrentCommands;
+const
+  THREADS = 4;
+  CHANNELS = 25;
+var
+  lName: string;
+  lSub: IvmRedisPubSubClient;
+  lReceived: Integer;
+
+  function CreateWorker(const aBase: string): ITask;
+  begin
+    Result := TTask.Create(
+      procedure
+      begin
+        for var I := 1 to CHANNELS do
+          lSub.Subscribe([aBase + ':' + IntToStr(I)],
+            procedure(const aMessage: TvmRedisPubSubMessage)
+            begin
+              if aMessage.MessageType = rmtMessage then
+                TInterlocked.Increment(lReceived);
+            end);
+      end);
+  end;
+
+var
+  lTasks: TArray<ITask>;
+begin
+  // Quattro thread si sottoscrivono mentre il listener riceve un flusso di messaggi
+  var lBase := UniqueName('test:19');
+  FPublisher.Connect;
+  lReceived := 0;
+  lSub := NewNamedSubscriber(lName);
+  lSub.Subscribe([lBase + ':flusso'], nil);
+
+  var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+  try
+    lThread.Start;
+
+    for var I := 1 to THREADS do
+      lTasks := lTasks + [CreateWorker(lBase + ':' + IntToStr(I)).Start];
+    for var I := 1 to 100 do
+      FPublisher.Publish(lBase + ':flusso', 'x');
+    TTask.WaitForAll(lTasks);
+
+    CheckEventually(
+      function: Boolean
+      begin
+        Result := Length(FPublisher.PubSubChannels(lBase + ':*')) = THREADS * CHANNELS + 1;
+      end, 'Tutte le sottoscrizioni dovrebbero essere arrivate al server');
+
+    for var I := 1 to THREADS do
+      for var J := 1 to CHANNELS do
+        FPublisher.Publish(Format('%s:%d:%d', [lBase, I, J]), 'x');
+
+    CheckEventually(function: Boolean begin Result := lReceived = THREADS * CHANNELS end, 'Messaggi mancanti');
+    Assert.IsTrue(lSub.IsConnected, 'La connessione dovrebbe essere intatta');
+  finally
+    lThread.Free;
+  end;
+  lSub.Disconnect;
+end;
+
+procedure TvmRedisPubSubTests.Test_Lost_ConnectRestoresSubscriptions;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  var lLost := 0;
+  try
+    FPublisher.Connect;
+    var lSub := NewNamedSubscriber(lName);
+    lSub.OnConnectionState :=
+      procedure(aState: TvmRedisPubSubConnectionState; const aError: string)
+      begin
+        if (aState = rcsLost) and (aError <> '') then
+          TInterlocked.Increment(lLost);
+      end;
+    lSub.Subscribe([lBase + ':a'], Recorder(lList, 'A'));
+    lSub.PSubscribe([lBase + ':p*'], Recorder(lList, 'P'));
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase + ':a', '0') = 1 end, 'Canale non attivo');
+
+      KillClient(lName);
+      CheckEventually(function: Boolean begin Result := not lSub.IsListening end, 'Senza AutoReconnect l''ascolto dovrebbe terminare');
+      Assert.AreEqual(1, lLost, 'La caduta dovrebbe essere segnalata una volta');
+    finally
+      lThread.Free;
+    end;
+
+    lSub.Connect;
+    lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase + ':a', '1') = 1 end, 'Canale non ripristinato');
+      FPublisher.Publish(lBase + ':p1', '2');
+
+      CheckEventually(
+        function: Boolean
+        begin
+          Result := (lList.IndexOf('A=1') >= 0) and (lList.IndexOf('P=2') >= 0);
+        end, 'Le sottoscrizioni dovrebbero essere ripristinate con i loro callback');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Disconnect_ForgetsSubscriptions;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  FPublisher.Connect;
+
+  var lSub := NewNamedSubscriber(lName);
+  lSub.Subscribe([lBase], OnMessageReceived);
+  CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase, 'x') = 1 end, 'Canale non attivo');
+
+  lSub.Disconnect;
+  lSub.Connect;
+  Sleep(200);
+  Assert.AreEqual(0, FPublisher.Publish(lBase, 'x'), 'Un Disconnect voluto dimentica le sottoscrizioni');
+  lSub.Disconnect;
+end;
+
+procedure TvmRedisPubSubTests.Test_AutoReconnect_RestoresSubscriptions;
+var
+  lName: string;
+begin
+  var lBase := UniqueName('test:19');
+  var lList := TStringList.Create;
+  var lStates := '';
+  try
+    FPublisher.Connect;
+    var lSub := NewNamedSubscriber(lName);
+    lSub.AutoReconnect := True;
+    lSub.OnConnectionState :=
+      procedure(aState: TvmRedisPubSubConnectionState; const aError: string)
+      begin
+        FMessageLock.Enter;
+        try
+          if aState = rcsLost then
+            lStates := lStates + 'L'
+          else
+            lStates := lStates + 'R';
+        finally
+          FMessageLock.Leave;
+        end;
+      end;
+    lSub.Subscribe([lBase], Recorder(lList, 'A'));
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    try
+      lThread.Start;
+      CheckEventually(function: Boolean begin Result := FPublisher.Publish(lBase, '0') = 1 end, 'Canale non attivo');
+
+      // Due cadute di seguito: la riconnessione deve funzionare ogni volta
+      KillClient(lName);
+      CheckEventually(function: Boolean begin Result := lStates = 'LR' end, 'Prima riconnessione');
+      KillClient(lName);
+      CheckEventually(function: Boolean begin Result := lStates = 'LRLR' end, 'Seconda riconnessione');
+
+      CheckEventually(
+        function: Boolean
+        begin
+          FPublisher.Publish(lBase, '1');
+          Result := lList.IndexOf('A=1') >= 0;
+        end, 'Il messaggio dopo la riconnessione dovrebbe arrivare');
+      Assert.IsTrue(lSub.IsListening, 'L''ascolto dovrebbe continuare');
+    finally
+      lThread.Free;
+    end;
+    lSub.Disconnect;
+  finally
+    lList.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_AutoReconnect_SubscribeWhileOffline;
+begin
+  gOffline := False;
+  var lBase := UniqueName('test:19');
+  var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(FConfig, nil, OFFLINE);
+  lSub.AutoReconnect := True;
+  lSub.Connect;
+  lSub.Subscribe([lBase + ':a', lBase + ':tolto'], nil);
+
+  var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+  try
+    lThread.Start;
+    CheckEventually(function: Boolean begin Result := lSub.IsListening end, 'Listener non partito');
+
+    gOffline := True;
+    CheckEventually(function: Boolean begin Result := not lSub.IsConnected end, 'Caduta non rilevata');
+
+    // Accettati anche senza connessione: contano alla riconnessione
+    lSub.Subscribe([lBase + ':b'], nil);
+    lSub.Unsubscribe([lBase + ':tolto']);
+
+    gOffline := False;
+    CheckEventually(function: Boolean begin Result := SentCount(lBase + ':b') = 1 end, 'Sottoscrizione non inviata alla riconnessione');
+
+    Assert.AreEqual(2, SentCount(lBase + ':a'), 'Il canale a va inviato di nuovo una volta');
+    Assert.AreEqual(1, SentCount(lBase + ':tolto'), 'Il canale annullato non va ripristinato');
+  finally
+    gOffline := False;
+    lThread.Free;
+  end;
+  lSub.Disconnect;
+end;
+
+procedure TvmRedisPubSubTests.Test_AutoReconnect_StopWhileOffline;
+begin
+  gOffline := False;
+  var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(FConfig, nil, OFFLINE);
+  lSub.AutoReconnect := True;
+  lSub.Connect;
+
+  var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+  try
+    lThread.Start;
+    gOffline := True;
+    CheckEventually(function: Boolean begin Result := not lSub.IsConnected end, 'Caduta non rilevata');
+
+    // Abbastanza per arrivare a un'attesa di 1 secondo tra i tentativi
+    Sleep(800);
+
+    var lWatch := TStopwatch.StartNew;
+    lSub.StopListening;
+    lThread.WaitFor;
+    Assert.IsTrue(lWatch.ElapsedMilliseconds < 400, 'Lo stop dovrebbe interrompere l''attesa tra i tentativi');
+  finally
+    gOffline := False;
+    lThread.Free;
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Thread_FreeStopsListener;
+begin
+  // Se Free non fermasse l'ascolto, questi cicli non finirebbero mai
+  gOffline := False;
+
+  for var I := 1 to 20 do
+  begin
+    var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(FConfig, nil, OFFLINE);
+    lSub.Connect;
+
+    var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+    lThread.Start;
+
+    // Nei cicli pari Free arriva subito, in quelli dispari ad ascolto avviato
+    if Odd(I) then
+      CheckEventually(function: Boolean begin Result := lSub.IsListening end, 'Listener non partito');
+
+    lThread.Free;
+    Assert.IsFalse(lSub.IsListening, 'L''ascolto dovrebbe essere terminato');
+  end;
+end;
+
+procedure TvmRedisPubSubTests.Test_Thread_StopBeforeListeningStarts;
+begin
+  gOffline := False;
+  var lSub: IvmRedisPubSubClient := TvmRedisPubSubClient.Create(FConfig, nil, OFFLINE);
+  lSub.Connect;
+
+  // Lo stop arriva quando il thread esiste ma non sta ancora ascoltando
+  var lThread := TvmRedisPubSubListenerThread.Create(lSub);
+  try
+    lSub.StopListening;
+    lThread.Start;
+    lThread.WaitFor;
+  finally
+    lThread.Free;
+  end;
+
+  // Un ascolto nuovo deve ripartire
+  lThread := TvmRedisPubSubListenerThread.Create(lSub);
+  try
+    lThread.Start;
+    CheckEventually(function: Boolean begin Result := lSub.IsListening end, 'Un nuovo ascolto dovrebbe partire');
+  finally
+    lThread.Free;
+  end;
+end;
+
+{$ENDREGION}
+
+initialization
+  gSentLock := TCriticalSection.Create;
+  gSentCommands := TStringList.Create;
+
+  TvmRedisTransportRegistry.RegisterProvider(OFFLINE,
+    function(const aConfig: TvmRedisConnectionConfig; const aLogger: IvmRedisLogger): IvmRedisTransport
+    begin
+      Result := TOfflineTransport.Create(aConfig, aLogger);
+    end);
+
+finalization
+  gSentCommands.Free;
+  gSentLock.Free;
 
 end.

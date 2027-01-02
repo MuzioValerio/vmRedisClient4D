@@ -891,6 +891,43 @@ finally
 end;
 ```
 
+### One callback per subscription
+
+Each channel and each pattern has its own callback. A new `Subscribe` on the same channel replaces only that one.
+
+```delphi
+lSubscriber.Subscribe(['orders'], HandleOrder);
+lSubscriber.Subscribe(['alerts'], HandleAlert);   // 'orders' still goes to HandleOrder
+```
+
+If a message matches both a channel and a pattern, Redis sends it twice: both callbacks receive it.
+
+While listening you can call `Subscribe` and `Unsubscribe` from any thread: the command is queued and the listener sends it, normally within 100 ms. A send error goes to the log, not to the caller. Callbacks run in the listener thread: use `TThread.Queue` to update the user interface.
+
+### Lost connection
+
+```delphi
+lSubscriber.AutoReconnect := True;   // default False
+lSubscriber.OnConnectionState :=
+  procedure(aState: TvmRedisPubSubConnectionState; const aError: string)
+  begin
+    case aState of
+      rcsLost:        WriteLn('Connection lost: ' + aError);
+      rcsReconnected: WriteLn('Reconnected');
+    end;
+  end;
+```
+
+| `AutoReconnect` | When the connection drops |
+|---|---|
+| `False` | Listening ends. `Connect` restores the subscriptions, then listening must be started again |
+| `True` | The listener retries at once, then with waits from 0.5 to 30 seconds, until it succeeds or is stopped. Then it restores the subscriptions |
+
+- Messages published during the outage **are lost**: Redis Pub/Sub does not store them.
+- After the restore, callbacks receive the `rmtSubscribe` and `rmtPSubscribe` confirmations again.
+- `Disconnect` is a deliberate close: it forgets the subscriptions.
+- `Terminate` and `Free` on the thread stop listening, even without `StopListening`.
+
 ### Full Pattern: Event Manager
 
 ```delphi
@@ -1539,6 +1576,7 @@ WriteLn(lConfig.ToConnectionString);
 - [x] **RTL and Indy transports** — no external libraries; SSL/TLS for Indy through TaurusTLS
 - [x] **Transport base class** — `TvmRedisBufferedTransport`: the connection is closed after a timeout
 - [x] **No hidden errors** — malformed replies, `AsInteger` on text and commands inside `MULTI` no longer return misleading values; `TryZScore`
+- [x] **Pub/Sub** — one callback per subscription, commands from any thread while listening, `AutoReconnect`
 
 ### Planned
 - [ ] Redis Streams (XADD, XREAD, XGROUP, XACK)

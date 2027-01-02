@@ -891,6 +891,43 @@ finally
 end;
 ```
 
+### Un callback per ogni sottoscrizione
+
+Ogni canale e ogni pattern ha il proprio callback. Una nuova `Subscribe` sullo stesso canale sostituisce solo il suo.
+
+```delphi
+lSubscriber.Subscribe(['ordini'],  GestisciOrdine);
+lSubscriber.Subscribe(['allarmi'], GestisciAllarme);   // 'ordini' resta a GestisciOrdine
+```
+
+Se un messaggio corrisponde sia a un canale sia a un pattern, Redis lo invia due volte: arriva a entrambi i callback.
+
+Con l'ascolto attivo puoi chiamare `Subscribe` e `Unsubscribe` da qualsiasi thread: il comando viene accodato e lo invia il listener, di norma entro 100 ms. Un errore di invio finisce nel log, non al chiamante. I callback vengono eseguiti nel thread del listener: per aggiornare l'interfaccia usa `TThread.Queue`.
+
+### Caduta della connessione
+
+```delphi
+lSubscriber.AutoReconnect := True;   // default False
+lSubscriber.OnConnectionState :=
+  procedure(aState: TvmRedisPubSubConnectionState; const aError: string)
+  begin
+    case aState of
+      rcsLost:        WriteLn('Connessione persa: ' + aError);
+      rcsReconnected: WriteLn('Riconnesso');
+    end;
+  end;
+```
+
+| `AutoReconnect` | Quando la connessione cade |
+|---|---|
+| `False` | L'ascolto termina. `Connect` ripristina le sottoscrizioni, poi va riavviato l'ascolto |
+| `True` | Il listener riprova subito, poi con attese da 0,5 a 30 secondi, finché non riesce o non viene fermato. Poi ripristina le sottoscrizioni |
+
+- I messaggi pubblicati durante l'interruzione **sono persi**: Redis Pub/Sub non li conserva.
+- Dopo il ripristino i callback ricevono di nuovo le conferme `rmtSubscribe` e `rmtPSubscribe`.
+- `Disconnect` è una chiusura voluta: dimentica le sottoscrizioni.
+- `Terminate` e `Free` del thread fermano l'ascolto, anche senza `StopListening`.
+
 ### Pattern Completo: Event Manager
 
 ```delphi
@@ -1539,6 +1576,7 @@ WriteLn(lConfig.ToConnectionString);
 - [x] **Transport RTL e Indy** — senza librerie esterne; SSL/TLS per Indy tramite TaurusTLS
 - [x] **Classe base dei transport** — `TvmRedisBufferedTransport`: dopo un timeout la connessione viene chiusa
 - [x] **Niente errori nascosti** — risposte malformate, `AsInteger` su testo e comandi in `MULTI` non danno più valori ingannevoli; `TryZScore`
+- [x] **Pub/Sub** — un callback per sottoscrizione, comandi da qualsiasi thread durante l'ascolto, `AutoReconnect`
 
 ### In Pianificazione
 - [ ] Redis Streams (XADD, XREAD, XGROUP, XACK)

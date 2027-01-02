@@ -41,6 +41,8 @@
    con buffer indicizzato invece di uno spostamento per ogni byte (#14).
    UseSSL con ValidateSSLCertificate = True solleva EvmRedisConfigException,
    perché GrijjyFoundation non verifica il certificato (#9)
+ - Updated:   29/12/2026 - in Windows rileva la chiusura della connessione da parte
+   del server, che GrijjyFoundation non segnala (#19)
 -----------------------------------------------------------------------------}
 
 unit vmRedis.Transport.Grijjy;
@@ -85,6 +87,7 @@ type
 
     procedure SetupSSL;
     procedure ResetIncoming;
+    function  PeerClosed: Boolean;
     function  TakeIncoming(var aBuffer: TBytes; aOffset, aCount: Integer): Integer;
 
     { Eventi di Grijjy, chiamati dai suoi thread di I/O }
@@ -105,6 +108,12 @@ type
   end;
 
 implementation
+
+uses
+{$IFDEF MSWINDOWS}
+  Winapi.Winsock2,
+{$ENDIF}
+  System.Math;
 
 { TvmRedisGrijjyTransport }
 
@@ -207,6 +216,27 @@ begin
   FIncomingEvent.SetEvent;
 end;
 
+function TvmRedisGrijjyTransport.PeerClosed: Boolean;
+{$IFDEF MSWINDOWS}
+var
+  lPoll: TWSAPollFD;
+begin
+  // In Windows Grijjy ignora la lettura di 0 byte, cioè la chiusura ordinata
+  // da parte del server, e non chiama OnDisconnected: lo si chiede al sistema,
+  // senza aspettare
+  lPoll.fd := FSocket.Socket;
+  lPoll.events := POLLIN;
+  lPoll.revents := 0;
+
+  Result := (WSAPoll(@lPoll, 1, 0) > 0) and ((lPoll.revents and (POLLHUP or POLLERR or POLLNVAL)) <> 0);
+end;
+{$ELSE}
+begin
+  // In Linux Grijjy riceve EPOLLRDHUP e chiama OnDisconnected
+  Result := False;
+end;
+{$ENDIF}
+
 function TvmRedisGrijjyTransport.TakeIncoming(var aBuffer: TBytes; aOffset, aCount: Integer): Integer;
 begin
   FIncomingLock.Enter;
@@ -303,6 +333,9 @@ begin
 end;
 
 function TvmRedisGrijjyTransport.DoReceive(var aBuffer: TBytes; aOffset, aCount, aTimeoutMs: Integer): Integer;
+const
+  // Ogni quanto, durante l'attesa, si controlla se il server ha chiuso
+  PEER_CHECK_MS = 100;
 var
   lWait: Cardinal;
 begin
@@ -315,19 +348,29 @@ begin
       Exit;
 
     if aTimeoutMs < 0 then
-      lWait := INFINITE
+      lWait := PEER_CHECK_MS
     else
     begin
       var lRemaining := aTimeoutMs - lWatch.ElapsedMilliseconds;
       if lRemaining <= 0 then
         Exit(0);
 
-      lWait := Cardinal(lRemaining);
+      lWait := Cardinal(Min(lRemaining, PEER_CHECK_MS));
     end;
 
     // L'evento può essere rimasto segnalato da dati già letti: in quel caso
     // il giro successivo non trova niente e torna ad aspettare
-    FIncomingEvent.WaitFor(lWait);
+    if (FIncomingEvent.WaitFor(lWait) = wrTimeout) and PeerClosed then
+    begin
+      // Gli ultimi dati possono essere ancora in consegna nei thread di Grijjy
+      FIncomingEvent.WaitFor(PEER_CHECK_MS);
+
+      Result := TakeIncoming(aBuffer, aOffset, aCount);
+      if Result = 0 then
+        raise EvmRedisConnectionException.Create('Connessione chiusa dal server');
+
+      Exit;
+    end;
   end;
 end;
 

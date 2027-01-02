@@ -3,7 +3,7 @@
 ![Delphi](https://img.shields.io/badge/Delphi-12%2B-red)
 ![Redis](https://img.shields.io/badge/Redis-7.x%20%7C%208.x-red)
 ![DUnitX](https://img.shields.io/badge/Framework-DUnitX-blue)
-![Test](https://img.shields.io/badge/Test-233%20%E2%9C%85-brightgreen)
+![Test](https://img.shields.io/badge/Test-245%20%E2%9C%85-brightgreen)
 ![Status](https://img.shields.io/badge/Status-All%20Passing-brightgreen)
 
 Suite di test DUnitX completa per **vmRedisClient**, un client Redis nativo scritto in Delphi con supporto a Redis 7.x e 8.x.
@@ -18,9 +18,9 @@ Suite di test DUnitX completa per **vmRedisClient**, un client Redis nativo scri
 |---|---|---|
 | `TvmRedisClientTests` | 151 | ✅ Tutti superati |
 | `TvmRedisPoolTests` | 44 | ✅ Tutti superati |
-| `TvmRedisPubSubTests` | 27 | ✅ Tutti superati |
+| `TvmRedisPubSubTests` | 39 | ✅ Tutti superati |
 | `TvmRedisProtocolTests` | 11 | ✅ Tutti superati |
-| **Totale** | **233** | ✅ **0 falliti / 0 errori** |
+| **Totale** | **245** | ✅ **0 falliti / 0 errori** |
 
 > Ultima esecuzione: 2026-12-29, con i transport `synapse`, `rtl` e `indy` (Win32 e Win64) e `grijjy` (Win32)
 
@@ -49,7 +49,7 @@ unit_test/
 ├── vmRedis.Tests.Config.pas        # Transport e server dei test
 ├── vmRedis.Client.Tests.pas        # Test per IvmRedisClient (151 test)
 ├── vmRedis.Pool.Tests.pas          # Test per il connection pool (44 test)
-├── vmRedis.PubSub.Tests.pas        # Test per Pub/Sub (27 test)
+├── vmRedis.PubSub.Tests.pas        # Test per Pub/Sub (39 test)
 └── vmRedis.Protocol.Tests.pas      # Risposte malformate e conversioni, senza server (11 test)
 ```
 
@@ -287,7 +287,7 @@ Test per il connection pool thread-safe.
 
 ---
 
-## Fixture 3 — `TvmRedisPubSubTests` (27 test)
+## Fixture 3 — `TvmRedisPubSubTests` (39 test)
 
 Test per il sistema Pub/Sub, publisher, subscriber, pattern e thread listener.
 
